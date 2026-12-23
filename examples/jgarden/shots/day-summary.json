@@ -1,0 +1,117 @@
+{
+ "target": "examples/jgarden/index.html",
+ "size": [
+  1440,
+  900
+ ],
+ "phone": [
+  375,
+  812
+ ],
+ "times": [
+  2.0,
+  2.4
+ ],
+ "shots": {
+  "full_a": "examples/jgarden/shots/day-full-a.png",
+  "full_b": "examples/jgarden/shots/day-full-b.png",
+  "motion": "examples/jgarden/shots/day-motion.png",
+  "drag": "examples/jgarden/shots/day-drag.png",
+  "wheel": "examples/jgarden/shots/day-wheel.png",
+  "phone": "examples/jgarden/shots/day-phone.png"
+ },
+ "fail": [],
+ "warn": [],
+ "motion": {
+  "ratio": 0.1799,
+  "bbox": [
+   232,
+   28,
+   1188,
+   896
+  ],
+  "grid3x3_pct": [
+   [
+    5.4,
+    23.6,
+    6.3
+   ],
+   [
+    12.3,
+    31.7,
+    19.2
+   ],
+   [
+    12.9,
+    38.6,
+    11.7
+   ]
+  ]
+ },
+ "control": {
+  "drag_ratio": 0.3258,
+  "wheel_ratio": 0.7135
+ },
+ "scene_rect": {
+  "x": 252,
+  "y": 84,
+  "w": 932,
+  "h": 808,
+  "cover": 0.9
+ },
+ "zooms": [],
+ "live": {
+  "ratio_500ms": 0.2037,
+  "paused_ratio": 0.0
+ },
+ "stats": {
+  "fps": 60,
+  "voxels": 19822,
+  "drawn": 19822,
+  "quality": 2,
+  "frameMs": 4.5,
+  "scale": 4,
+  "frozen": false,
+  "buffer": [
+   360,
+   225
+  ]
+ },
+ "stats_frozen": {
+  "fps": 1,
+  "voxels": 19822,
+  "drawn": 19822,
+  "quality": 2,
+  "frameMs": 10.1,
+  "scale": 4,
+  "frozen": true,
+  "buffer": [
+   360,
+   225
+  ]
+ },
+ "phone_rect": {
+  "x": 0,
+  "y": 261.8238636363637,
+  "w": 372.1590909090909,
+  "h": 321.02272727272725,
+  "cover": 0.99
+ },
+ "phone_stats": {
+  "fps": 60,
+  "voxels": 19822,
+  "drawn": 19822,
+  "quality": 2,
+  "frameMs": 9.5,
+  "scale": 2.84,
+  "frozen": false,
+  "buffer": [
+   264,
+   571
+  ]
+ },
+ "phone_throttle": 4.0,
+ "errors": [],
+ "external": [],
+ "seconds": 17.3
+}

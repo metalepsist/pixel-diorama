@@ -1,0 +1,806 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>일본식 정원 픽셀 디오라마</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0d1e; }
+  /* 버퍼 크기 캔버스를 CSS 로 정수 배 확대한다(브라우저가 최근접으로 키움 — 프레임마다 큰 캔버스에 다시 그리지 않음) */
+  canvas#view, canvas.glow { position: fixed; left: 0; top: 0; image-rendering: pixelated; }
+  canvas#view { touch-action: none; cursor: grab; }
+  canvas.glow { pointer-events: none; mix-blend-mode: screen; }
+  @supports (mix-blend-mode: plus-lighter) { canvas.glow { mix-blend-mode: plus-lighter; } }
+  canvas#view:active { cursor: grabbing; }
+  #hint { position: fixed; left: 10px; bottom: 8px; font: 11px/1.4 ui-monospace, Menlo, monospace;
+    color: rgba(255,255,255,.55); pointer-events: none; user-select: none; }
+</style>
+</head>
+<body>
+<canvas id="view" role="img" aria-label="일본식 정원 픽셀 디오라마"></canvas>
+<div id="hint">드래그 회전 · 휠 확대 · Space 정지 · N 낮/밤</div>
+<script>
+'use strict';
+/* =====================================================================
+ * 엔진 — 2D canvas z-buffer 복셀 렌더러 (WebGL 아님)
+ * 장면을 바꿀 때는 이 블록을 고치지 않는다. 아래 "장면" 블록만 바꾼다.
+ *
+ * 쓰는 법
+ *   const D = createDiorama({ canvas, bw:320, bh:240, pitch:30, spin:.4 });
+ *   D.build(B => { B.set(x,y,z,[r,g,b],tag) ... });   // 정적 복셀(정수 좌표)
+ *   D.shade = (tag,x,y,z,t,out) => {...};               // 태그 복셀의 색·밝기를 매 프레임 바꿈
+ *   D.dynamic = (R,t) => {...};                         // 움직이는 것: R.voxel/R.sprite/R.line/R.glow/R.sky/R.blend
+ *   D.post = (P,t) => {...};                            // 후처리: P.cel/P.posterize/P.saturate/P.outline
+ *   D.start();
+ * 주인공 등록(필수 — 검사 도구가 주인공마다 크기·가림·겹침을 잰다)
+ *   const TREE = D.subject('트리', { need: '요청 원문 그대로', looks: ['형태·색 요구 원문', ...] });
+ *   const FLOCK = D.subject('새 떼', { need: '...', count: 5 });  // 여럿으로 된 주인공은 개체 수(개체당 크기로 잰다)
+ *   D.build(B => { B.as(TREE); ...트리 복셀...; B.as(0); });   // 정적 복셀에 주인공 번호
+ *   D.dynamic = (R,t) => { R.as(FLOCK); ...R.sprite/voxel/line/blend...; R.as(0); };
+ *   반투명(R.blend)은 알파 0.35 이상인 픽셀만 "보이는 픽셀"로 센다.
+ * 주소 인자: ?t=초 (시간 고정, 입력이 있을 때만 다시 그림) · ?q=0|1|2 (품질 고정)
+ * 검사용: window.__stats {fps,voxels,drawn,quality,frameMs,scale,frozen} · window.__diorama{measure,subjects,period}
+ *         window.__subjects (등록 목록)
+ * ===================================================================== */
+function createDiorama(opt) {
+  const o = Object.assign({
+    bw: 320, bh: 240,          // 저해상도 버퍼 크기
+    pitch: 30,                 // 내려다보는 각도(도)
+    yaw: 0,                    // 시작 방향(라디안)
+    spin: 0.4,                 // 계속 돌기(라디안/초). sway 를 쓰면 무시
+    sway: 0, swayPeriod: 36,   // 좌우로 흔들기: 진폭(라디안)·주기(초)
+    zoomMin: 0.7, zoomMax: 2.5,
+    fit: 0.9,                  // 장면이 버퍼에서 차지할 비율(긴 쪽 기준)
+    centerY: 0.5,              // 장면 중심을 버퍼 높이의 어디에 둘지
+    extraTop: 0,               // 정적 복셀 위로 더 올라가는 움직이는 것(칸) — 맞춤 계산에 넣음
+    light: [-0.45, 0.8, 0.4],  // 보는 쪽 기준 빛 방향(x 오른쪽, y 위, z 보는 사람 쪽)
+    ambient: 0.45, diffuse: 0.65,
+    sky: ['#0b0d1e', '#1c2244'], // 기본 하늘(위·아래) — background 를 쓰면 대신 그림
+    voxelPx: 0,                // 복셀 한 칸을 찍는 픽셀 크기. 0 이면 배율에서 자동
+    cullBottom: true,          // 아래만 드러난 복셀 빼기(기울기는 -18도까지만 내려가므로 안 보임)
+  }, opt || {});
+
+  // bw×bh 는 "최소 상자"다. 실제 버퍼는 화면 비율에 맞춰 한쪽만 늘린다(픽셀 크기는 그대로, 테두리 띠가 안 생김).
+  // 버퍼·깊이·배경 배열은 화면 크기가 바뀔 때만 다시 만든다 — 프레임마다 만들지 않는다.
+  let BW = o.bw, BH = o.bh, N = BW * BH;
+  const view = o.canvas, buf = view, bctx = view.getContext('2d');
+  const glowC = document.createElement('canvas'); glowC.className = 'glow'; glowC.setAttribute('aria-hidden', 'true');
+  view.after(glowC);                                   // 발광 후광 층: 같은 크기로 겹치고 plus-lighter 로 더한다
+  const gctx = glowC.getContext('2d');
+  let glowShown = false;
+  let img, px, zb, skyPx, mark, ib;                  // px: ABGR(리틀 엔디언) · zb: 클수록 가까움 · ib: 픽셀마다 주인공 번호(0 = 없음)
+  function alloc(w, h) {
+    BW = w; BH = h; N = w * h; buf.width = w; buf.height = h; glowC.width = w; glowC.height = h;
+    img = bctx.createImageData(w, h); px = new Uint32Array(img.data.buffer);
+    zb = new Float32Array(N); skyPx = new Uint32Array(N); mark = new Uint8Array(N); ib = new Uint8Array(N);
+  }
+  alloc(BW, BH);
+  const EMPTY = -1e9;
+
+  const cl = v => v < 0 ? 0 : v > 255 ? 255 : v | 0;
+  const pack = (r, g, b) => (0xff000000 | (cl(b) << 16) | (cl(g) << 8) | cl(r)) >>> 0;
+  const hex = h => { const n = parseInt(h.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; };
+
+  // ---- 주소 인자
+  const qs = new URLSearchParams(location.search);
+  const frozenT = qs.has('t') ? parseFloat(qs.get('t')) || 0 : null;
+  const forcedQ = qs.has('q') ? Math.max(0, Math.min(2, parseInt(qs.get('q'), 10) || 0)) : null;
+
+  // ---- 복셀 짓기
+  const vox = new Map();
+  const K = (x, y, z) => ((x + 512) * 1024 + (y + 512)) * 1024 + (z + 512);
+  let bSid = 0;                                        // B.as(id) 로 정한 지금의 주인공 번호
+  const B = {
+    set(x, y, z, rgb, tag = 0) { x |= 0; y |= 0; z |= 0; vox.set(K(x, y, z), [x, y, z, rgb, tag, bSid]); },
+    as(id) { bSid = id | 0; },
+    del(x, y, z) { vox.delete(K(x | 0, y | 0, z | 0)); },
+    has(x, y, z) { return vox.has(K(x | 0, y | 0, z | 0)); },
+    get(x, y, z) { return vox.get(K(x | 0, y | 0, z | 0)); },
+    each(fn) { for (const v of [...vox.values()]) fn(v[0], v[1], v[2], v[3], v[4]); },
+    rng: seeded,
+  };
+  function seeded(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+  // 노출된 복셀만 형식 배열에 담는다. 법선 = 비어 있는 이웃 방향의 합(27가지 중 하나).
+  let VN = 0, VX, VY, VZ, VC, VT, VNI, VS, TAGGED = new Int32Array(0);
+  let rxz = 1, ymin = 0, ymax = 1;
+  function finalize() {
+    const list = [];
+    for (const v of vox.values()) {
+      const [x, y, z] = v; let nx = 0, ny = 0, nz = 0, open = false;
+      if (!vox.has(K(x + 1, y, z))) { nx++; open = true; }
+      if (!vox.has(K(x - 1, y, z))) { nx--; open = true; }
+      if (!vox.has(K(x, y + 1, z))) { ny++; open = true; }
+      if (!vox.has(K(x, y - 1, z))) { ny--; open = true; }
+      if (!vox.has(K(x, y, z + 1))) { nz++; open = true; }
+      if (!vox.has(K(x, y, z - 1))) { nz--; open = true; }
+      // 아래만 드러난 복셀(받침 밑면)은 위에서 내려다보는 카메라에 안 보이므로 뺀다
+      if (open && !(o.cullBottom && nx === 0 && nz === 0 && ny < 0)) list.push([v, (nx + 1) * 9 + (ny + 1) * 3 + (nz + 1)]);
+    }
+    VN = list.length;
+    VX = new Int16Array(VN); VY = new Int16Array(VN); VZ = new Int16Array(VN);
+    VC = new Uint32Array(VN); VT = new Uint8Array(VN); VNI = new Uint8Array(VN); VS = new Uint8Array(VN);
+    const tagged = []; rxz = 1; ymin = 1e9; ymax = -1e9;
+    for (let i = 0; i < VN; i++) {
+      const [v, ni] = list[i], c = v[3];
+      VX[i] = v[0]; VY[i] = v[1]; VZ[i] = v[2]; VNI[i] = ni; VT[i] = v[4]; VS[i] = v[5] || 0;
+      VC[i] = (c[0] << 16) | (c[1] << 8) | c[2];
+      if (v[4]) tagged.push(i);
+      rxz = Math.max(rxz, Math.hypot(v[0] + 0.5, v[2] + 0.5));
+      ymin = Math.min(ymin, v[1]); ymax = Math.max(ymax, v[1] + 1);
+    }
+    TAGGED = Int32Array.from(tagged);
+    if (!VN) { ymin = 0; ymax = 1; }
+  }
+
+  // ---- 상태
+  const D = {
+    opts: o, B, get BW() { return BW; }, get BH() { return BH; },
+    shade: null, dynamic: null, post: null, background: null, onKey: null, onQuality: null,
+    quality: { level: forcedQ == null ? 2 : forcedQ, particles: 1 },
+    user: { yaw: 0, pitch: 0, zoom: 1 },
+    paused: false, frozen: frozenT != null, time: frozenT || 0,
+  };
+  // ---- 주인공 등록: 검사 도구가 주인공마다 보이는 픽셀·상자·가림·겹침을 잰다
+  const subjects = window.__subjects = [];
+  D.subject = (name, op = {}) => {
+    if (subjects.length >= 250) throw new Error('주인공은 250개까지');
+    // count: 여럿으로 된 주인공(행렬·떼·굴뚝 셋)의 개체 수 — 검사는 개체당 크기로 잰다
+    const s = { id: subjects.length + 1, name: String(name), need: op.need || String(name), looks: op.looks || [], rgb: op.rgb || null, count: Math.max(1, op.count | 0) };
+    subjects.push(s); return s.id;
+  };
+  const setQ = l => { D.quality.level = l; D.quality.particles = [0.35, 0.65, 1][l]; if (D.onQuality) D.onQuality(l); };
+  setQ(D.quality.level);
+
+  // ---- 배경(하늘) 미리 만들기
+  function makeSky() {
+    const a = hex(o.sky[0]), b = hex(o.sky[o.sky.length - 1]);
+    for (let y = 0; y < BH; y++) {
+      const f = y / (BH - 1), c = pack(a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f);
+      skyPx.fill(c, y * BW, y * BW + BW);
+    }
+  }
+  D.setSky = fn => { D.skyFn = fn; if (document.body) pageBg(); for (let y = 0; y < BH; y++) for (let x = 0; x < BW; x++) { const c = fn(x, y); skyPx[y * BW + x] = pack(c[0], c[1], c[2]); } };
+
+  // ---- 화면 크기·정수 배 확대
+  let dpr = 1, k = 1, dx = 0, dy = 0;
+  const pageBg = () => { document.body.style.background = `linear-gradient(${o.sky[0]}, ${o.sky[o.sky.length - 1]}) fixed`; };
+  function resize() {
+    dpr = Math.min(3, window.devicePixelRatio || 1);
+    const W = Math.round(innerWidth * dpr), H = Math.round(innerHeight * dpr);
+    const f = Math.min(W / o.bw, H / o.bh);
+    // 정수 배가 원칙. 내림 때문에 25% 넘게 작아지면(작은 화면) 소수 배로 채운다.
+    k = f >= 1 && Math.floor(f) / f >= 0.75 ? Math.floor(f) : f;
+    const nw = Math.max(o.bw, Math.floor(W / k)), nh = Math.max(o.bh, Math.floor(H / k));
+    if (nw !== BW || nh !== BH) { alloc(nw, nh); makeSky(); if (D.skyFn) D.setSky(D.skyFn); }
+    // CSS 상자: 버퍼 1px = 장치 픽셀 k 개. 가운데 둔다
+    const cw = BW * k / dpr, ch = BH * k / dpr;
+    dx = (innerWidth - cw) / 2; dy = (innerHeight - ch) / 2;
+    for (const c of [view, glowC]) Object.assign(c.style, { width: cw + 'px', height: ch + 'px', left: dx + 'px', top: dy + 'px' });
+    pageBg(); dirty = true;
+  }
+
+  // ---- 투영 준비(프레임마다)
+  let cy = 1, sy = 0, cp = 1, sp = 0, S = 2, ox = BW / 2, oy = BH / 2, splat = 3, half = 1;
+  const Ltab = new Float32Array(27);
+  const lv = (() => { const l = o.light, n = Math.hypot(l[0], l[1], l[2]); return [l[0] / n, l[1] / n, l[2] / n]; })();
+  function camera(t) {
+    const auto = o.sway ? Math.sin(t * 2 * Math.PI / o.swayPeriod) * o.sway : t * o.spin;
+    const yaw = o.yaw + auto + D.user.yaw, pit = (o.pitch + D.user.pitch) * Math.PI / 180;
+    cy = Math.cos(yaw); sy = Math.sin(yaw); cp = Math.cos(pit); sp = Math.sin(pit);
+    // 장면 맞춤: 가로 = 지름, 세로 = 높이 투영 + 바닥 원의 앞뒤 투영
+    const top = (ymax + o.extraTop) * cp + rxz * sp, bot = ymin * cp - rxz * sp;
+    // 세로 화면에서는 폭이 묶이므로 폭을 조금 더 채운다(작은 화면에서 주요 물체가 덜 작아지게)
+    const fw = BH > BW ? Math.max(o.fit, 0.96) : o.fit;
+    const fitS = Math.min(fw * BW / (2 * rxz), o.fit * BH / (top - bot));
+    S = fitS * D.user.zoom;
+    ox = BW / 2; oy = BH * o.centerY + (top + bot) / 2 * S;
+    splat = o.voxelPx || Math.max(1, Math.ceil(S * 1.15)); half = splat / 2;
+    for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) for (let c = 0; c < 3; c++) {
+      let nx = a - 1, ny = b - 1, nz = c - 1; const n = Math.hypot(nx, ny, nz);
+      if (!n) { ny = 1; } else { nx /= n; ny /= n; nz /= n; }
+      const xr = nx * cy - nz * sy, zr = nx * sy + nz * cy, up = ny * cp - zr * sp, tw = zr * cp + ny * sp;
+      Ltab[a * 9 + b * 3 + c] = o.ambient + o.diffuse * Math.max(0, xr * lv[0] + up * lv[1] + tw * lv[2]);
+    }
+  }
+  // 월드 → 버퍼 좌표. 결과는 공유 객체(복사해서 쓸 것)
+  const PJ = { x: 0, y: 0, d: 0 };
+  function project(x, y, z) {
+    const xr = x * cy - z * sy, zr = x * sy + z * cy;
+    PJ.x = ox + xr * S; PJ.y = oy - (y * cp - zr * sp) * S; PJ.d = zr * cp + y * sp; return PJ;
+  }
+
+  // ---- 그리기 도구(움직이는 것)
+  const out = { r: 0, g: 0, b: 0, L: 1 };
+  let drawn = 0, glows = [];
+  // rSid: R.as(id) 로 정한 지금의 주인공 번호. mMode/mId: 측정 때만 — 1 = mId 만 그림, 2 = mId 만 빼고 그림
+  let rSid = 0, mMode = 0, mId = 0;
+  const skipR = () => mMode !== 0 && (mMode === 1 ? rSid !== mId : rSid === mId);
+  function fillSq(cx, cy2, d, size, col) {
+    const x0 = Math.round(cx - size / 2), y0 = Math.round(cy2 - size / 2);
+    const xa = x0 < 0 ? 0 : x0, ya = y0 < 0 ? 0 : y0, xb = Math.min(BW, x0 + size), yb = Math.min(BH, y0 + size);
+    for (let y = ya; y < yb; y++) { let q = y * BW + xa; for (let x = xa; x < xb; x++, q++) if (d > zb[q]) { zb[q] = d; px[q] = col; ib[q] = rSid; } }
+  }
+  const R = {
+    t: 0, dt: 0, get S() { return S; }, get quality() { return D.quality; },
+    get px() { return px; }, get zb() { return zb; }, get BW() { return BW; }, get BH() { return BH; },
+    project(x, y, z) { const p = project(x, y, z); return { x: p.x, y: p.y, d: p.d }; },
+    // 이후에 그리는 것을 주인공 id 로 표시(0 = 주인공 아님). 다 그리면 R.as(0)
+    as(id) { rSid = id | 0; },
+    // 움직이는 복셀 한 칸(소수 좌표 가능). L 을 주면 그 밝기로(발광), 아니면 위를 보는 면 밝기
+    voxel(x, y, z, rgb, L, size) {
+      if (skipR()) return;
+      const p = project(x, y, z), l = L == null ? Ltab[13 + 3] : L;
+      fillSq(p.x, p.y, p.d, size ? Math.max(1, Math.ceil(S * size * 1.15)) : splat, pack(rgb[0] * l, rgb[1] * l, rgb[2] * l));
+    },
+    // 반투명(연기·물보라): 깊이 검사만 하고 깊이는 쓰지 않는다
+    blend(bx, by, d, rgb, a) {
+      if (skipR()) return;
+      bx |= 0; by |= 0; if (bx < 0 || by < 0 || bx >= BW || by >= BH) return;
+      const q = by * BW + bx; if (d < zb[q]) return; const c = px[q];
+      const r = c & 255, g = c >> 8 & 255, b = c >> 16 & 255;
+      px[q] = pack(r + (rgb[0] - r) * a, g + (rgb[1] - g) * a, b + (rgb[2] - b) * a);
+      if (rSid && a >= 0.35) ib[q] = rSid;            // 옅은 반투명은 주인공 픽셀로 세지 않는다
+    },
+    // 빈 하늘에만 찍기(눈송이·별)
+    sky(bx, by, rgb, a = 1) {
+      bx |= 0; by |= 0; if (bx < 0 || by < 0 || bx >= BW || by >= BH) return;
+      const q = by * BW + bx; if (zb[q] > EMPTY) return; const c = px[q];
+      px[q] = pack((c & 255) + (rgb[0] - (c & 255)) * a, (c >> 8 & 255) + (rgb[1] - (c >> 8 & 255)) * a, (c >> 16 & 255) + (rgb[2] - (c >> 16 & 255)) * a);
+    },
+    line(a, b, rgb) {
+      if (skipR()) return;
+      const A = R.project(a[0], a[1], a[2]), Bp = R.project(b[0], b[1], b[2]), col = pack(rgb[0], rgb[1], rgb[2]);
+      const n = Math.max(1, Math.ceil(Math.hypot(Bp.x - A.x, Bp.y - A.y)));
+      for (let i = 0; i <= n; i++) { const u = i / n, X = Math.round(A.x + (Bp.x - A.x) * u), Y = Math.round(A.y + (Bp.y - A.y) * u);
+        if (X < 0 || Y < 0 || X >= BW || Y >= BH) continue; const q = Y * BW + X, d = A.d + (Bp.d - A.d) * u + 0.01;
+        if (d > zb[q]) { zb[q] = d; px[q] = col; ib[q] = rSid; } }
+    },
+    // 스프라이트 빌보드: 월드 점에 그림을 세운다. outline 을 주면 1px 대비 외곽선
+    sprite(spr, x, y, z, op = {}) {
+      if (!spr || skipR()) return;
+      const p = project(x, y, z), sc = (op.scale || 1), w = Math.max(1, Math.round(spr.w * sc)), h = Math.max(1, Math.round(spr.h * sc));
+      const x0 = Math.round(p.x - w / 2), y0 = Math.round(p.y - h * (op.anchorY == null ? 0.5 : op.anchorY)), d = p.d + (op.bias || 0);
+      const opaque = (i, j) => { if (i < 0 || j < 0 || i >= w || j >= h) return false; let si = Math.floor(i / sc), sj = Math.floor(j / sc);
+        if (op.flip) si = spr.w - 1 - si; return spr.a[sj * spr.w + si] !== 0; };
+      const ol = op.outline ? pack(op.outline[0], op.outline[1], op.outline[2]) : 0;
+      for (let j = -1; j <= h; j++) for (let i = -1; i <= w; i++) {
+        const X = x0 + i, Y = y0 + j; if (X < 0 || Y < 0 || X >= BW || Y >= BH) continue;
+        const q = Y * BW + X;
+        if (opaque(i, j)) { if (d > zb[q] - 0.001) { let si = Math.floor(i / sc), sj = Math.floor(j / sc); if (op.flip) si = spr.w - 1 - si;
+            zb[q] = d + 0.001; px[q] = spr.c[sj * spr.w + si]; ib[q] = rSid; } }
+        else if (ol && (opaque(i - 1, j) || opaque(i + 1, j) || opaque(i, j - 1) || opaque(i, j + 1)) && d > zb[q]) { zb[q] = d; px[q] = ol; ib[q] = rSid; }
+      }
+    },
+    // 발광 후광: 별도 층에 lighter 로 더한다. 가려진 빛은 그리지 않는다
+    glow(x, y, z, rgb, radius, strength = 0.6) {
+      if (skipR()) return;
+      const p = project(x, y, z); const X = Math.round(p.x), Y = Math.round(p.y);
+      if (X < -radius || Y < -radius || X > BW + radius || Y > BH + radius) return;
+      if (X >= 0 && Y >= 0 && X < BW && Y < BH && zb[Y * BW + X] > p.d + 1.5) return;
+      glows.push([p.x, p.y, rgb, radius * (S / 2), strength]);
+    },
+  };
+
+  // ---- 후처리 도구
+  const P = {
+    get px() { return px; }, get zb() { return zb; }, get BW() { return BW; }, get BH() { return BH; },
+    isScene: q => zb[q] > EMPTY,
+    // 밝기를 levels 단계로 끊는다(셀 셰이딩). 움직이는 무늬는 진폭이 한 단계(1/levels)보다 커야 살아남는다
+    cel(levels) {
+      for (let q = 0; q < N; q++) { if (zb[q] <= EMPTY) continue; const c = px[q], r = c & 255, g = c >> 8 & 255, b = c >> 16 & 255;
+        const l = (r * 0.3 + g * 0.59 + b * 0.11) / 255; if (l <= 0) continue;
+        const t = Math.min(1.25, (Math.floor(l * levels) + 0.5) / levels) / l; px[q] = pack(r * t, g * t, b * t); }
+    },
+    posterize(step) {
+      for (let q = 0; q < N; q++) { if (zb[q] <= EMPTY) continue; const c = px[q];
+        px[q] = pack(Math.round((c & 255) / step) * step, Math.round((c >> 8 & 255) / step) * step, Math.round((c >> 16 & 255) / step) * step); }
+    },
+    saturate(f) {
+      for (let q = 0; q < N; q++) { if (zb[q] <= EMPTY) continue; const c = px[q], r = c & 255, g = c >> 8 & 255, b = c >> 16 & 255, m = (r + g + b) / 3;
+        px[q] = pack(m + (r - m) * f, m + (g - m) * f, m + (b - m) * f); }
+    },
+    // 외곽선: 장면 바깥 윤곽(하늘 쪽 1px)과 깊이 차이가 jump 보다 큰 앞뒤 경계(뒤쪽 1px)
+    outline(rgb, jump = 4, outer = true) {
+      const col = pack(rgb[0], rgb[1], rgb[2]); mark.fill(0);
+      for (let y = 1; y < BH - 1; y++) for (let x = 1; x < BW - 1; x++) {
+        const q = y * BW + x, d = zb[q];
+        if (d <= EMPTY) { if (outer && (zb[q - 1] > EMPTY || zb[q + 1] > EMPTY || zb[q - BW] > EMPTY || zb[q + BW] > EMPTY)) mark[q] = 1; }
+        else if (zb[q - 1] > d + jump || zb[q + 1] > d + jump || zb[q - BW] > d + jump || zb[q + BW] > d + jump) mark[q] = 1;
+      }
+      for (let q = 0; q < N; q++) if (mark[q]) px[q] = col;
+    },
+  };
+
+  // ---- 프레임
+  let last = performance.now(), dirty = true, frames = 0, fpsT = last, fps = 0, msSum = 0, lowRuns = 0;
+  const stats = window.__stats = { fps: 0, voxels: 0, drawn: 0, quality: D.quality.level, frameMs: 0, scale: 1, frozen: D.frozen, buffer: [BW, BH] };
+
+  function render(t, dt) {
+    const t0 = performance.now();
+    camera(t); px.set(skyPx); zb.fill(EMPTY); ib.fill(0); glows.length = 0; drawn = 0; rSid = 0;
+    if (D.background) D.background(R, t);
+    const sh = D.shade, s = splat, hs = half;
+    let ti = 0, nextTag = TAGGED.length ? TAGGED[0] : -1;
+    for (let i = 0; i < VN; i++) {
+      if (mMode !== 0 && (mMode === 1 ? VS[i] !== mId : VS[i] === mId)) { if (i === nextTag) nextTag = TAGGED[++ti] ?? -1; continue; }
+      const x = VX[i], y = VY[i], z = VZ[i], sid = VS[i];
+      const xr = x * cy - z * sy, zr = x * sy + z * cy;
+      const X0 = Math.round(ox + xr * S - hs), Y0 = Math.round(oy - (y * cp - zr * sp) * S - hs);
+      if (X0 >= BW || Y0 >= BH || X0 + s <= 0 || Y0 + s <= 0) { if (i === nextTag) nextTag = TAGGED[++ti] ?? -1; continue; }
+      const d = zr * cp + y * sp, c = VC[i];
+      let L = Ltab[VNI[i]], r = c >> 16, g = c >> 8 & 255, b = c & 255;
+      if (i === nextTag) {
+        nextTag = TAGGED[++ti] ?? -1;
+        if (sh) { out.r = r; out.g = g; out.b = b; out.L = L; sh(VT[i], x, y, z, t, out); r = out.r; g = out.g; b = out.b; L = out.L; }
+      }
+      const col = pack(r * L, g * L, b * L);
+      const xa = X0 < 0 ? 0 : X0, ya = Y0 < 0 ? 0 : Y0, xb = X0 + s > BW ? BW : X0 + s, yb = Y0 + s > BH ? BH : Y0 + s;
+      for (let yy = ya; yy < yb; yy++) { let q = yy * BW + xa; for (let xx = xa; xx < xb; xx++, q++) if (d > zb[q]) { zb[q] = d; px[q] = col; ib[q] = sid; } }
+      drawn++;
+    }
+    R.t = t; R.dt = dt;
+    if (D.dynamic) D.dynamic(R, t);
+    rSid = 0;
+    if (mMode !== 0) return;                           // 측정용 그리기는 화면에 내지 않는다
+    if (D.post) D.post(P, t);
+    bctx.putImageData(img, 0, 0);
+    // 후광 층(버퍼와 같은 크기 캔버스, CSS 로 같이 확대)
+    if (glows.length || glowShown) {
+      gctx.clearRect(0, 0, BW, BH); gctx.globalCompositeOperation = 'lighter';
+      for (const [gx, gy, c, rad, a] of glows) {
+        const gr = gctx.createRadialGradient(gx, gy, 0, gx, gy, rad);
+        gr.addColorStop(0, `rgba(${c[0]},${c[1]},${c[2]},${a})`); gr.addColorStop(0.45, `rgba(${c[0]},${c[1]},${c[2]},${a * 0.35})`);
+        gr.addColorStop(1, `rgba(${c[0]},${c[1]},${c[2]},0)`);
+        gctx.fillStyle = gr; gctx.fillRect(gx - rad, gy - rad, rad * 2, rad * 2);
+      }
+      glowShown = glows.length > 0;
+    }
+    msSum += performance.now() - t0;
+  }
+
+  function loop(now) {
+    const dt = Math.min(0.1, (now - last) / 1000); last = now;
+    if (!D.frozen && !D.paused) D.time += dt;
+    if (!D.frozen && !D.paused || dirty) { render(D.time, D.paused || D.frozen ? 0 : dt); dirty = false; frames++; }
+    if (now - fpsT >= 1000) {
+      fps = frames * 1000 / (now - fpsT);
+      Object.assign(stats, { fps: Math.round(fps * 10) / 10, voxels: VN, drawn, quality: D.quality.level,
+        frameMs: frames ? Math.round(msSum / frames * 10) / 10 : 0, scale: Math.round(k * 100) / 100, frozen: D.frozen, buffer: [BW, BH] });
+      // 자동 품질: 1초 창이 두 번 연속 40fps 아래면 한 단계 내린다(?q= 로 고정했으면 안 함)
+      if (forcedQ == null && !D.frozen && !D.paused && frames > 0 && fps < 40 && D.quality.level > 0) {
+        if (++lowRuns >= 2) { setQ(D.quality.level - 1); lowRuns = 0; }
+      } else lowRuns = 0;
+      frames = 0; msSum = 0; fpsT = now;
+    }
+    requestAnimationFrame(loop);
+  }
+
+  // ---- 입력: 드래그 회전(세로 끌기는 기울기), 휠·두 손가락 확대, Space 정지
+  const ptrs = new Map(); let pinch = 0;
+  view.addEventListener('pointerdown', e => { view.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.clientX, e.clientY]); });
+  view.addEventListener('pointermove', e => {
+    const p = ptrs.get(e.pointerId); if (!p) return;
+    if (ptrs.size === 1) {
+      D.user.yaw += (e.clientX - p[0]) * 0.01;
+      D.user.pitch = Math.max(-18, Math.min(25, D.user.pitch + (e.clientY - p[1]) * 0.15));
+    } else if (ptrs.size === 2) {
+      const [a, b] = [...ptrs.values()], dist = Math.hypot(a[0] - b[0], a[1] - b[1]);
+      if (pinch) D.user.zoom = Math.max(o.zoomMin, Math.min(o.zoomMax, D.user.zoom * dist / pinch)); pinch = dist;
+    }
+    p[0] = e.clientX; p[1] = e.clientY; dirty = true;
+  });
+  const up = e => { ptrs.delete(e.pointerId); pinch = 0; };
+  view.addEventListener('pointerup', up); view.addEventListener('pointercancel', up);
+  view.addEventListener('wheel', e => { e.preventDefault();
+    D.user.zoom = Math.max(o.zoomMin, Math.min(o.zoomMax, D.user.zoom * Math.exp(-e.deltaY * 0.0012))); dirty = true; }, { passive: false });
+  window.addEventListener('keydown', e => {
+    if (e.code === 'Space') { e.preventDefault(); D.paused = !D.paused; dirty = true; }
+    else if (D.onKey) { D.onKey(e); dirty = true; }
+  });
+  window.addEventListener('resize', resize);
+
+  // ---- 스프라이트: 그림을 cols×rows 격자로 샘플링, 어두운 바탕은 투명
+  D.loadSprite = (src, op = {}) => new Promise(res => {
+    const im = new Image();
+    im.onload = () => {
+      try {
+        const c = document.createElement('canvas'); c.width = im.width; c.height = im.height;
+        const x = c.getContext('2d'); x.drawImage(im, 0, 0); const d = x.getImageData(0, 0, im.width, im.height).data;
+        const cols = op.cols || im.width, rows = op.rows || im.height, top = op.cropTop || 0, bot = op.cropBottom || 0, key = op.key == null ? 60 : op.key;
+        const spr = { w: cols, h: rows, c: new Uint32Array(cols * rows), a: new Uint8Array(cols * rows) };
+        for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+          const sx = Math.floor((i + 0.5) / cols * im.width), sy = Math.floor((top + (j + 0.5) / rows * (1 - top - bot)) * im.height), q = (sy * im.width + sx) * 4;
+          if (d[q + 3] < 128 || d[q] + d[q + 1] + d[q + 2] < key) continue;
+          spr.c[j * cols + i] = pack(d[q], d[q + 1], d[q + 2]); spr.a[j * cols + i] = 1;
+        }
+        res(spr);
+      } catch (err) { res(null); }
+    };
+    im.onerror = () => res(null);
+    im.src = src;
+  });
+  D.sliceSprite = (spr, c0, c1) => { const w = c1 - c0, s = { w, h: spr.h, c: new Uint32Array(w * spr.h), a: new Uint8Array(w * spr.h) };
+    for (let j = 0; j < spr.h; j++) for (let i = 0; i < w; i++) { s.c[j * w + i] = spr.c[j * spr.w + c0 + i]; s.a[j * w + i] = spr.a[j * spr.w + c0 + i]; } return s; };
+
+  D.build = fn => { fn(B); finalize(); stats.voxels = VN; dirty = true; return D; };
+  D.rebuild = fn => { vox.clear(); return D.build(fn); };
+  D.redraw = () => { dirty = true; };
+  D.start = () => { makeSky(); resize(); requestAnimationFrame(t => { last = t; fpsT = t; loop(t); }); return D; };
+  window.__diorama = {
+    D,
+    // 장면이 차지하는 화면 영역(CSS px)과 비중
+    sceneRect() {
+      let x0 = BW, y0 = BH, x1 = -1, y1 = -1;
+      for (let y = 0; y < BH; y++) for (let x = 0; x < BW; x++) if (zb[y * BW + x] > EMPTY) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      if (x1 < 0) return null;
+      const u = k / dpr, r = { x: dx + x0 * u, y: dy + y0 * u, w: (x1 - x0 + 1) * u, h: (y1 - y0 + 1) * u };
+      r.cover = Math.round(Math.max(r.w / innerWidth, r.h / innerHeight) * 100) / 100; return r;
+    },
+    project(x, y, z) { camera(D.time); const p = project(x, y, z); return { x: dx + p.x * k / dpr, y: dy + p.y * k / dpr }; },
+    subjects: () => subjects.map(s => Object.assign({}, s)),
+    // 한 바퀴(또는 흔들기 한 주기) 초 — 검사 도구가 이 안에서 여러 시각을 고른다
+    period: () => o.sway ? o.swayPeriod : o.spin ? 2 * Math.PI / Math.abs(o.spin) : 12,
+    // 시각 t 에서 주인공마다: 보이는 픽셀(px)·상자(버퍼 px, CSS px)·가림 비율(occluded: 혼자 그렸을 때 대비 가려진 몫)·
+    // 겹침 비율(overlap: 보이는 픽셀 중 바로 뒤에 다른 주인공이 있는 몫 — 앞을 지나며 섞임)·평균색. 측정 뒤 그 시각을 화면에 그린다
+    measure(t) {
+      if (t != null) D.time = +t;
+      const u = k / dpr, res = [];
+      const box = (id) => { let n = 0, x0 = BW, y0 = BH, x1 = -1, y1 = -1, r = 0, g = 0, b = 0;
+        for (let y = 0; y < BH; y++) for (let x = 0; x < BW; x++) { const q = y * BW + x; if (ib[q] !== id) continue;
+          n++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; const c = px[q]; r += c & 255; g += c >> 8 & 255; b += c >> 16 & 255; }
+        return { n, x0, y0, x1, y1, rgb: n ? [r / n | 0, g / n | 0, b / n | 0] : null }; };
+      mMode = 0; render(D.time, 0);
+      const full = ib.slice(), fullBox = subjects.map(s => box(s.id));
+      for (const s of subjects) {
+        const fb = fullBox[s.id - 1];
+        mMode = 1; mId = s.id; render(D.time, 0); const alone = box(s.id);
+        // 자기만 빼고 다시 그려, 자기가 보이는 픽셀 바로 뒤에 다른 주인공이 있는지 센다(받침·땅은 겹침으로 치지 않음)
+        mMode = 2; render(D.time, 0); let behind = 0; const by = {};
+        for (let q = 0; q < N; q++) if (full[q] === s.id && ib[q] !== 0) { behind++; by[ib[q]] = (by[ib[q]] || 0) + 1; }
+        let top = 0; for (const key in by) if (!top || by[key] > by[top]) top = +key;
+        const w = fb.n ? fb.x1 - fb.x0 + 1 : 0, h = fb.n ? fb.y1 - fb.y0 + 1 : 0;
+        res.push({ id: s.id, name: s.name, px: fb.n, alonePx: alone.n, w, h,
+          css: fb.n ? { x: dx + fb.x0 * u, y: dy + fb.y0 * u, w: w * u, h: h * u } : null,
+          aloneCss: alone.n ? { x: dx + alone.x0 * u, y: dy + alone.y0 * u, w: (alone.x1 - alone.x0 + 1) * u, h: (alone.y1 - alone.y0 + 1) * u } : null,
+          occluded: alone.n ? Math.max(0, Math.round((1 - fb.n / alone.n) * 1000) / 1000) : 1,
+          overlap: fb.n ? Math.round(behind / fb.n * 1000) / 1000 : 0, overlapWith: top ? subjects[top - 1].name : null, rgb: fb.rgb });
+      }
+      mMode = 0; mId = 0; render(D.time, 0); dirty = true;
+      return { t: D.time, buffer: [BW, BH], cssPerPx: u, subjects: res };
+    },
+  };
+  return D;
+}
+
+// title: 일본식 정원 픽셀 디오라마
+// hint: 드래그 회전 · 휠 확대 · Space 정지 · N 낮/밤
+/* =====================================================================
+ * 장면 — 일본식 정원 픽셀 디오라마 (examples 전용 모형: 집·연못·폭포·잉어·다리·석등·벚나무)
+ *  요청 목록(주인공·움직임·성능)
+ *   주인공: 둥근 받침(r46)+흰 단 두 겹 · 연못·폭포·연잎/연꽃·잉어 4 · 붉은 아치 다리 · 목조 집(툇마루·장지문·등롱)
+ *           · 큰 석등+작은 석등 2 · 물받이·수반 · 벚나무 2 · 소나무 2 · 관목 22 · 디딤돌 7
+ *   움직임: 좌우 흔들기(±35°) · 폭포 흐름 무늬 · 물 일렁임·반짝임 · 잉어 헤엄 · 꽃잎 180 낙하 · 별 깜빡임 · 구름 · 등불 흔들림
+ *   성능:   버벅이면 꽃잎·관목 수를 줄인다(품질 1·0단계)
+ *   후처리: 밝기 4단계 · 채도 1.25 · 색 24단위 · 외곽선(밤 남보라/낮 짙은 초록) · 10단 띠 하늘+바둑판 디더링
+ *  주인공 표(D.subject 로 등록)
+ *   | 주인공  | 요구 원문                       | 형태·색 요구                              |
+ *   | 폭포    | 바위 언덕에서 연못으로 폭포 (폭 3) | 흰·파랑 줄무늬가 아래로 흐름 · 아래 물보라 |
+ *   | 큰 석등 | 집 오른쪽 앞 큰 석등             | 회색 돌 석등 · 불창에 따뜻한 빛           |
+ *   | 잉어    | 연못에 잉어 4마리 (4개체)         | 빨강·흰 몸통 6칸, 꼬리 살랑              |
+ *   | 다리    | 붉은 아치 다리                   | 가운데가 솟은 붉은 아치 · 난간 기둥       |
+ * ===================================================================== */
+const qs = new URLSearchParams(location.search);
+let night = !qs.get('day');
+const D = createDiorama({ canvas: document.getElementById('view'), bw: 264, bh: 198, pitch: 33,
+  yaw: 0, sway: 0.61, swayPeriod: 30, zoomMin: 0.7, zoomMax: 2.5, fit: 0.98, extraTop: 0, sky: ['#0a0c34', '#f6c2c8'] });
+const FALL_ID = D.subject('폭포', { need: '바위 언덕에서 연못으로 떨어지는 폭포', looks: ['흰·파랑 줄무늬가 아래로 흐른다', '아래에 흰 물보라'] });
+const LANTERN_ID = D.subject('큰 석등', { need: '집 오른쪽 앞 큰 석등', looks: ['회색 돌 석등', '불창에 따뜻한 빛'] });
+const KOI_ID = D.subject('잉어', { need: '연못에서 헤엄치는 잉어 4마리', count: 4, looks: ['빨강·흰 몸통', '꼬리가 살랑인다'] });
+const BRIDGE_ID = D.subject('다리', { need: '연못을 건너는 붉은 아치 다리', looks: ['가운데가 솟은 붉은 아치', '난간 기둥'] });
+
+const hash = (a, b, c) => { let h = (a * 374761393 + b * 668265263 + c * 1440662683) | 0; h = (h ^ (h >>> 13)) * 1274126177 | 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967296; };
+const RAD = 46;
+const GRASS = [[104, 164, 70], [90, 148, 60], [120, 176, 80]], ROCK = [[150, 138, 120], [128, 118, 102], [170, 158, 138]];
+const WOOD = [186, 138, 86], WOOD2 = [150, 104, 62], DARKW = [96, 62, 38], ROOF = [124, 80, 52], ROOF2 = [100, 64, 42];
+const SHOJI = [248, 240, 220], SHOJI_BAR = [206, 184, 146], TATAMI = [204, 198, 132], STONE = [156, 148, 134], BARK = [98, 60, 40];
+const PINK = [[252, 192, 212], [244, 168, 196], [255, 214, 228], [234, 146, 180]];
+const inA = (x, z) => ((x - 3) / 19) ** 2 + ((z - 25) / 9) ** 2 < 1, inB = (x, z) => ((x + 11) / 9) ** 2 + ((z - 19) / 7) ** 2 < 1;
+const inPond = (x, z) => inA(x, z) || inB(x, z);
+const pondEdge = (x, z) => Math.min(Math.hypot((x - 3) / 19, (z - 25) / 9), Math.hypot((x + 11) / 9, (z - 19) / 7));
+const LAMPS = [];       // 발광 후광 자리 [x,y,z,색,반지름,세기]
+// 태그: 3 장지문(밤에 안에서 불 켠 듯) · 6 물 · 7 폭포 · 8 붉은 등롱 · 9 석등 불창 · 11 폭포 물보라
+
+function rock(B, cx, cy, cz, r, h = 1) {
+  for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++) for (let dy = -1; dy <= r * h; dy++) {
+    const d = Math.hypot(dx, dz, dy / h); if (d > r + 0.35 - hash(cx + dx, cy + dy, cz + dz) * 0.6) continue;
+    B.set(cx + dx, cy + dy, cz + dz, ROCK[(hash(dx + cx, dy, dz + cz) * 3) | 0]);
+  }
+}
+
+function buildScene(B, q) {
+  const rnd = B.rng(31); LAMPS.length = 0;
+  // 받침: 잔디 세 톤 / 밝은 흙 / 짙은 흙, 연못은 2칸 낮게 판다
+  for (let x = -RAD; x <= RAD; x++) for (let z = -RAD; z <= RAD; z++) {
+    if (Math.hypot(x + 0.5, z + 0.5) > RAD) continue;
+    const p = inPond(x + 0.5, z + 0.5);
+    for (let y = -5; y < 0; y++) {
+      if (p && y >= -2) continue;
+      if (p && y === -3) { const e = pondEdge(x + 0.5, z + 0.5); B.set(x, y, z, e > 0.7 ? [96, 206, 206] : e > 0.4 ? [70, 182, 196] : [52, 156, 182], 6); continue; }
+      B.set(x, y, z, y === -1 ? GRASS[(hash(x, 0, z) * 3) | 0] : y >= -3 ? [150, 112, 72] : [100, 74, 50]);
+    }
+  }
+  // 흰 단 두 겹(안쪽 높고 바깥 낮음, 폭 2) + 금색 줄
+  for (let x = -RAD - 5; x <= RAD + 5; x++) for (let z = -RAD - 5; z <= RAD + 5; z++) {
+    const r = Math.hypot(x + 0.5, z + 0.5); if (r <= RAD || r > RAD + 4) continue;
+    const outer = r > RAD + 2, top = outer ? -2 : 0;
+    for (let y = -6; y <= top; y++) B.set(x, y, z, y === top - 1 ? [222, 184, 96] : [240, 236, 226]);
+  }
+  // 바위 26개(연못 둘레) + 왼쪽 큰 바위, 폭포 앞은 비움
+  for (let i = 0; i < 26; i++) {
+    const a = i / 26 * Math.PI * 2, x = Math.round(3 + Math.cos(a) * 21), z = Math.round(25 + Math.sin(a) * 10.6);
+    if (x >= -18 && x <= -10 && z <= 17) continue;
+    if (x >= 3 && x <= 11 && (z < 17 || z > 33)) continue;                    // 다리 자리
+    if (Math.hypot(x, z) > RAD - 2) continue;
+    rock(B, x, -2, z, 1 + (i % 5 === 0 ? 1 : 0), 0.8);                        // 낮은 바위: 물 위 잉어를 가리지 않게
+  }
+  for (const [x, z, r] of [[-21, 21, 2], [-20, 15, 2], [-23, 26, 2], [-2, 13, 1]]) rock(B, x, -2, z, r, 1.2);
+  // 바위 언덕 + 폭포(폭 3, 앞면이 연못 쪽을 봄)
+  rock(B, -14, -2, 9, 5, 1.9);
+  B.as(FALL_ID);
+  for (let x = -15; x <= -13; x++) {
+    for (let z = 12; z <= 16; z++) for (let y = -2; y <= 9; y++) B.del(x, y, z);
+    for (let y = -2; y <= 7; y++) B.set(x, y, 13, [196, 236, 246], 7);         // 떨어지는 물
+    for (let z = 8; z <= 13; z++) { B.set(x, 8, z, [120, 200, 220], 7); B.del(x, 9, z); }
+    for (const dz of [14, 15]) B.set(x, -3, dz, [240, 250, 252], 11);           // 물보라
+  }
+  B.as(0);
+  // 연잎 5장(3×3 에서 한 칸 빠짐), 그중 4장에 연꽃
+  [[10, 22, 0], [16, 28, 1], [-3, 27, 2], [19, 22, 3], [-1, 21, -1]].forEach(([x, z, f]) => {
+    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) if (!(dx === 1 && dz === -1)) B.set(x + dx, -2, z + dz, [118, 176, 74]);
+    if (f >= 0) { const c = f % 2 ? [252, 248, 242] : [246, 150, 190];
+      B.set(x, -1, z, [255, 214, 90]); B.set(x - 1, -1, z, c); B.set(x + 1, -1, z, c); B.set(x, -1, z + 1, c); B.set(x, -1, z - 1, c); B.set(x, 0, z, c); }
+  });
+  // 붉은 아치 다리: z 12~36, 폭 5, 가운데 4칸 솟음, 난간 기둥 3칸마다
+  B.as(BRIDGE_ID);
+  for (let z = 12; z <= 36; z++) {
+    const u = (z - 12) / 24, h = Math.round(4 * Math.sin(u * Math.PI));
+    for (let x = 5; x <= 9; x++) { B.set(x, h, z, z % 2 ? [150, 96, 66] : [136, 84, 58]); B.set(x, h - 1, z, [110, 64, 44]); }
+    for (const x of [4, 10]) { B.set(x, h, z, [214, 46, 34]); if (z % 3 === 0) { B.set(x, h + 1, z, [228, 54, 38]); B.set(x, h + 2, z, [240, 70, 44]); } else B.set(x, h + 2, z, [240, 70, 44]); }
+  }
+  B.as(0);
+  // 집: x -15..15(31), z -17..-2(16), 툇마루 z -1..3
+  const X0 = -15, X1 = 15, Z0 = -17, Z1 = -2;
+  for (let x = X0; x <= X1; x++) for (let z = Z0; z <= Z1 + 5; z++) {
+    if (z <= Z1) B.set(x, 0, z, STONE); else if (z === Z1 + 1) B.set(x, 0, z, STONE);
+    for (let y = 1; y <= 2; y++) B.set(x, y, z, z > Z1 ? (z % 2 ? WOOD : [196, 150, 98]) : WOOD2);
+  }
+  for (let x = X0 + 1; x < X1; x++) for (let z = Z0 + 1; z < Z1; z++) B.set(x, 2, z, (x + z) % 7 === 0 ? [176, 172, 110] : TATAMI);
+  for (let x = -3; x <= 3; x++) for (let z = -11; z <= -8; z++) B.set(x, 3, z, DARKW);       // 낮은 상
+  for (let x = X0; x <= X1; x++) for (let z = Z0; z <= Z1; z++) {
+    const edge = x === X0 || x === X1 || z === Z0 || z === Z1; if (!edge) continue;
+    for (let y = 3; y <= 9; y++) {
+      const post = ((x - X0) % 5 === 0 && (z === Z0 || z === Z1)) || ((z - Z0) % 5 === 0 && (x === X0 || x === X1)) || ((x === X0 || x === X1) && (z === Z0 || z === Z1));
+      if (z === Z1 && !post && x > -6 && x < 6 && y < 9 && y > 3) continue;                 // 앞 장지문 가운데는 열림
+      if (post) B.set(x, y, z, DARKW);
+      else if (y === 3 || y === 9) B.set(x, y, z, WOOD);
+      else { const bar = (x + z) % 2 === 0 || y % 2 === 0; B.set(x, y, z, bar ? SHOJI_BAR : SHOJI, 3); }
+    }
+  }
+  // 박공지붕: 용마루 x 방향, 처마 2칸, 기와 두 톤 줄무늬
+  const ZC = -9.5;
+  for (let x = X0 - 2; x <= X1 + 2; x++) for (let z = Z0 - 2; z <= Z1 + 2; z++) {
+    const dz = Math.abs(z + 0.5 - ZC), y = 10 + Math.floor(10 - dz);
+    B.set(x, y, z, x % 2 ? ROOF : ROOF2); if (dz < 1) B.set(x, y + 1, z, DARKW);
+  }
+  for (const x of [X0, X1]) for (let z = Z0; z <= Z1; z++) {                                   // 박공 벽(크림 삼각형 + 나무 줄)
+    const dz = Math.abs(z + 0.5 - ZC), yt = 10 + Math.floor(10 - dz);
+    for (let y = 10; y < yt; y++) B.set(x, y, z, (y - 10) % 3 === 2 ? WOOD : [232, 214, 178]);
+  }
+  for (const x of [X0 + 1, X1 - 1]) { B.set(x, 9, Z1 + 3, DARKW); B.set(x, 8, Z1 + 3, [226, 52, 40], 8); B.set(x, 7, Z1 + 3, [226, 52, 40], 8);
+    LAMPS.push([x + 0.5, 7.5, Z1 + 3.5, [255, 90, 60], 9, 0.55]); }
+  // 디딤돌 7개: 앞 왼쪽 가장자리 → 툇마루
+  for (let i = 0; i < 7; i++) { const u = i / 6, x = Math.round(-33 + 19 * u), z = Math.round(30 - 26 * u + Math.sin(u * 3) * 2);
+    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) B.set(x + dx, 0, z + dz, [200, 196, 186]); }
+  // 큰 석등(집 오른쪽 앞) + 흰 자갈
+  const LX = 23, LZ = 7;
+  for (let dx = -5; dx <= 5; dx++) for (let dz = -5; dz <= 5; dz++) if (Math.hypot(dx, dz) < 5) { const v = B.get(LX + dx, -1, LZ + dz); if (v) B.set(LX + dx, -1, LZ + dz, hash(dx, 1, dz) < 0.5 ? [236, 230, 214] : [214, 206, 190]); }
+  B.as(LANTERN_ID); stoneLantern(B, LX, LZ, 6, true); B.as(0);
+  stoneLantern(B, -26, 33, 3, false); stoneLantern(B, 26, 26, 3, false);
+  // 대나무 물받이 + 돌 수반
+  for (let y = 0; y < 6; y++) B.set(33, y, 15, [204, 186, 96]);
+  for (let x = 29; x <= 33; x++) B.set(x, 5, 15, [214, 196, 104]);
+  rock(B, 29, 0, 16, 1, 1); B.set(29, 2, 16, [70, 170, 180], 6);
+  // 벚나무 두 그루(오른쪽 .85배), 떨어진 꽃잎
+  sakura(B, -24, -27, 1, rnd); sakura(B, 24, -25, 0.85, rnd);
+  pine(B, -36, -10, 1); pine(B, 37, 4, -1);
+  // 관목: 품질에 따라 22 / 15 / 9
+  const want = [9, 15, 22][q]; let placed = 0;
+  for (let tries = 0; placed < want && tries < 400; tries++) {
+    const x = Math.round(-40 + rnd() * 80), z = Math.round(-40 + rnd() * 80);
+    if (Math.hypot(x, z) > RAD - 4 || pondEdge(x, z) < 1.35 || (x > -20 && x < 20 && z > -22 && z < 7) || B.has(x, 0, z) || B.has(x, 1, z)) continue;
+    if (Math.hypot(x - LX, z - LZ) < 7 || (x > 2 && x < 12 && z > 8 && z < 40)) continue;
+    const r = 1.6 + rnd() * 1.4, flower = placed % 2 === 0; placed++;
+    for (let a = -3; a <= 3; a++) for (let b = -3; b <= 3; b++) for (let c = 0; c < 3; c++)
+      if (Math.hypot(a, b, c * 1.3) < r) B.set(x + a, c, z + b, flower && hash(a + x, c, b + z) < 0.22 ? [214, 54, 60] : (a + b + c) & 1 ? [62, 124, 62] : [84, 146, 66]);
+  }
+  // 원판 밖으로 나간 땅 위 복셀 정리(흰 단은 남김)
+  B.each((x, y, z) => { if (y >= 1 && y <= 3 && Math.hypot(x + 0.5, z + 0.5) > RAD) B.del(x, y, z); });
+}
+
+function stoneLantern(B, x0, z0, h, big) {
+  const S1 = [176, 168, 150], S2 = [158, 150, 134];
+  for (let y = 0; y < h; y++) B.set(x0, y, z0, S1), big && B.set(x0 + 1, y, z0, S1), big && B.set(x0, y, z0 + 1, S1), big && B.set(x0 + 1, y, z0 + 1, S1);
+  const c = big ? 0.5 : 0, R1 = big ? 2.6 : 1.6;
+  const ring = (y, r, col) => { for (let dx = -3; dx <= 4; dx++) for (let dz = -3; dz <= 4; dz++) if (Math.abs(dx - c) + Math.abs(dz - c) <= r) B.set(x0 + dx, y, z0 + dz, col); };
+  ring(h, R1, S2);
+  const fy = big ? [h + 1, h + 2, h + 3] : [h + 1];
+  for (const y of fy) for (let dx = big ? -1 : -1; dx <= (big ? 2 : 1); dx++) for (let dz = big ? -1 : -1; dz <= (big ? 2 : 1); dz++) {
+    const edge = big ? (dx === -1 || dx === 2 || dz === -1 || dz === 2) : (dx !== 0 || dz !== 0);
+    const corner = big ? ((dx === -1 || dx === 2) && (dz === -1 || dz === 2)) : (dx !== 0 && dz !== 0);
+    if (!edge && big) continue;
+    const win = !corner;
+    B.set(x0 + dx, y, z0 + dz, win ? [255, 222, 140] : S1, win ? 9 : 0);
+  }
+  const top = fy[fy.length - 1] + 1;
+  ring(top, R1 + (big ? 1.5 : 1), S2); ring(top + 1, R1 - 0.2, S2); B.set(x0, top + 2, z0, S1); if (big) { B.set(x0 + 1, top + 2, z0 + 1, S1); B.set(x0, top + 3, z0, S1); }
+  LAMPS.push([x0 + c + 0.5, fy[0] + (big ? 1 : 0) + 0.5, z0 + c + 0.5, [255, 210, 120], big ? 22 : 11, big ? 0.75 : 0.55]);
+}
+
+function sakura(B, TX, TZ, sc, rnd) {
+  const H = Math.round(17 * sc);
+  for (let y = 0; y < H; y++) { const wx = Math.round(Math.sin(y * 0.32) * 1.2);
+    for (let dx = -2; dx <= 1; dx++) for (let dz = -2; dz <= 1; dz++) if (Math.hypot(dx + 0.5, dz + 0.5) < 2.2 + (y < 3 ? 0.6 : 0)) B.set(TX + dx + wx, y, TZ + dz, BARK); }
+  const BR = [[-13, 24, 4], [12, 25, 7], [-5, 29, 11], [8, 30, -7], [-1, 33, -2]];
+  for (const [bx, by, bz] of BR) for (let k = 0; k <= 24; k++) { const u = k / 24, x = Math.round(TX + bx * sc * u), y = Math.round(H - 2 + (by * sc - H + 2) * u), z = Math.round(TZ + bz * sc * u);
+    B.set(x, y, z, BARK); B.set(x, y + 1, z, BARK); }
+  const CL = [[0, 34, 0, 10], [-13, 28, 4, 8], [12, 29, 7, 9], [-5, 32, 11, 8], [8, 33, -7, 9], [-10, 31, -8, 8], [3, 38, 2, 7], [14, 26, -3, 6]];
+  for (const [bx, by, bz, r] of CL) { const R = Math.round(r * sc);
+    for (let a = -R; a <= R; a++) for (let b = -R; b <= R; b++) for (let c = -Math.round(R * 0.6); c <= Math.round(R * 0.6); c++) {
+      if (Math.hypot(a, b, c / 0.6) > R || rnd() < 0.12) continue;
+      const x = TX + Math.round(bx * sc) + a, y = Math.round(by * sc) + c, z = TZ + Math.round(bz * sc) + b;
+      if (Math.hypot(x, z) > RAD + 2) continue;
+      B.set(x, y, z, PINK[(hash(a, b, c) * 4) | 0]);
+    } }
+  for (let i = 0; i < 240; i++) { const x = Math.round(TX - 16 + rnd() * 32), z = Math.round(TZ - 10 + rnd() * 24);   // 떨어진 꽃잎(잔디 색을 바꿈)
+    const v = B.get(x, -1, z); if (v && !B.has(x, 0, z) && Math.hypot(x, z) < RAD) B.set(x, -1, z, PINK[i & 3]); }
+}
+
+function pine(B, x0, z0, dir) {
+  let x = x0;
+  for (let y = 0; y < 11; y++) { B.set(Math.round(x), y, z0, BARK); B.set(Math.round(x) + 1, y, z0, BARK); B.set(Math.round(x), y, z0 + 1, BARK); x += dir * (y < 6 ? 0.55 : -0.25); }
+  [[0, 11, 5], [-dir * 5, 8, 4], [dir * 4, 6, 3.5], [dir * 1, 13, 3.5]].forEach(([dx, y, r]) => {
+    for (let a = -6; a <= 6; a++) for (let b = -6; b <= 6; b++) for (let c = 0; c < 2; c++)
+      if (Math.hypot(a, b * 1.15) < r - c * 1.1) B.set(Math.round(x) + dx + a, y + c, z0 + b, c ? [96, 148, 62] : (a + b) & 1 ? [66, 118, 52] : [80, 134, 58]);
+  });
+}
+
+let builtQ = D.quality.level;
+D.build(B => buildScene(B, builtQ));
+D.onQuality = l => { builtQ = l; D.rebuild(B => buildScene(B, l)); };
+
+// ---- 낮밤
+const NIGHT_SKY = [[10, 12, 52], [16, 26, 104], [30, 46, 170], [56, 72, 214], [96, 88, 226], [142, 98, 220], [190, 112, 206], [228, 142, 200], [248, 182, 206], [252, 214, 210]];
+const DAY_SKY = [[84, 162, 238], [104, 176, 244], [126, 190, 248], [148, 204, 250], [170, 216, 252], [192, 228, 252], [210, 236, 252], [226, 244, 252], [238, 248, 250], [246, 252, 248]];
+function moonPos() { const m = Math.min(D.BW, D.BH * 1.33); return [D.BW / 2 + m * 0.3, D.BH / 2 - m * 0.27, m * 0.085]; }
+function skyFn(x, y) {
+  const P = night ? NIGHT_SKY : DAY_SKY, v = y / (D.BH - 1) * 10; let i = Math.floor(v);
+  if (v - i > 0.72 && (x + y) & 1) i++;                     // 띠 경계 바둑판 디더링
+  let c = P[Math.min(9, i)].slice();
+  if (night) {
+    const [mx, my, mr] = moonPos(), d = Math.hypot(x - mx, y - my);
+    if (d < mr - 1.5) c = [255, 242, 206]; else if (d < mr) c = [255, 150, 180];
+    else if (d < mr * 2.2) { const f = ((1 - (d - mr) / (mr * 1.2)) ** 2) * 0.4; const ring = Math.floor(f * 6) / 6;  // 계단진 달무리
+      c = c.map((v2, j) => v2 + ([250, 226, 190][j] - v2) * ring); }
+  }
+  return c;
+}
+function applyMode() {
+  const o = D.opts; o.ambient = night ? 0.34 : 0.66; o.diffuse = night ? 0.46 : 0.5;
+  o.sky = night ? ['#0a0c34', '#fcd6d2'] : ['#54a2ee', '#f6fcf8']; D.setSky(skyFn); D.redraw();
+}
+D.onKey = e => { if (e.key === 'n' || e.key === 'N') { night = !night; applyMode(); } };
+
+D.shade = (tag, x, y, z, t, o) => {
+  if (tag === 6) {                                          // 물: 월드 좌표 물결(진폭이 한 단계 이상), 반짝 칸
+    const w = Math.sin(x * 0.55 + z * 0.35 + t * 1.8) + Math.sin(x * -0.3 + z * 0.8 - t * 1.3);
+    o.L *= w > 0.9 ? 1.32 : w < -0.9 ? 0.82 : 1;
+    if (hash(x, z, Math.floor(t * 2.5)) > 0.985) { o.r = 236; o.g = 252; o.b = 250; o.L = 1.2; }
+  } else if (tag === 7) {                                   // 폭포: 월드 y 기준 줄무늬가 아래로 흐름. 1.45 / .7 은 셀 셰이딩 한 단계(.25)를 넘는다
+    const on = Math.sin(y * 1.5 + z * 1.5 + x * 0.6 + t * 9) > 0.1;
+    if (on) { o.r = 236; o.g = 252; o.b = 255; o.L = 1.3; } else { o.r = 70; o.g = 150; o.b = 200; o.L = night ? 0.95 : 1; }
+  } else if (tag === 11) {                                  // 물보라
+    o.L = Math.sin(t * 11 + x * 2.1 + z) > 0 ? 1.4 : 0.95;
+  } else if (tag === 3 && night) { o.r = 255; o.g = 232; o.b = 176; o.L = 1.05; }
+  else if (tag === 8) o.L = night ? 1.45 : 1.1;
+  else if (tag === 9) o.L = night ? 1.35 + 0.15 * Math.sin(t * 13 + x) * Math.sin(t * 7.3) : 1.05;
+};
+
+// ---- 움직이는 것
+const KOI = [
+  { a: [236, 50, 36], b: [255, 248, 240], cx: -6, cz: 24, rx: 6, rz: 3.5, s: 0.55, p: 0 },
+  { a: [255, 132, 30], b: [236, 50, 36], cx: 16, cz: 25, rx: 4.5, rz: 4, s: -0.6, p: 2 },
+  { a: [255, 250, 244], b: [230, 52, 40], cx: 15, cz: 26, rx: 2.5, rz: 3.5, s: 0.7, p: 4 },
+  { a: [255, 250, 236], b: [222, 200, 160], cx: -11, cz: 19, rx: 4.5, rz: 3, s: -0.65, p: 1 },
+];
+const STAR_COL = [[255, 120, 220], [110, 240, 255], [150, 255, 140], [255, 232, 110], [255, 255, 255]];
+const CLOUDS = [[0.1, 0.12, 26], [0.32, 0.07, 18], [0.62, 0.15, 30], [0.86, 0.09, 20], [0.48, 0.3, 16]];
+const TREES = [[-24, -27, 1], [24, -25, 0.85]];
+
+D.dynamic = (R, t) => {
+  // 잉어: 머리 쪽으로 몸통 6칸, 꼬리 살랑. 짙은 그림자 칸을 먼저 깔아 물빛과 대비를 만든다
+  R.as(KOI_ID);
+  for (const k of KOI) {
+    const a = k.p + t * k.s, sg = Math.sign(k.s);
+    const hx = k.cx + Math.cos(a) * k.rx, hz = k.cz + Math.sin(a) * k.rz;
+    let tx = -Math.sin(a) * k.rx * sg, tz = Math.cos(a) * k.rz * sg; const tl = Math.hypot(tx, tz); tx /= tl; tz /= tl;
+    for (let s = 0; s < 6; s++) {
+      const w = Math.sin(t * 7 - s * 0.9) * s * 0.16, x = hx - tx * s * 1.1 + tz * w, z = hz - tz * s * 1.1 - tx * w;
+      if (!inPond(x, z)) continue;
+      R.voxel(x + 0.35, -2.75, z + 0.35, [16, 60, 74], 1);
+      const col = s % 3 === 1 ? k.b : k.a, L = night ? 1.0 : 1.08;
+      R.voxel(x, -2.0, z, col, L);
+      if (s < 5) R.voxel(x + tz * 0.7, -2.0, z - tx * 0.7, s === 0 ? k.a : col, L);       // 몸통 2칸 폭(꼬리 끝만 1칸)
+    }
+  }
+  R.as(0);
+  // 꽃잎: 시간의 함수(떨어져 닿으면 다시 위에서), 수는 품질 단계로
+  const n = Math.round(180 * R.quality.particles);
+  for (let i = 0; i < n; i++) {
+    const [TX, TZ] = TREES[i % 2], per = 9 + hash(i, 1, 0) * 8, u = ((t / per + hash(i, 2, 0)) % 1 + 1) % 1;
+    const y = 36 - u * 36, x = TX - 14 + hash(i, 3, 0) * 28 + Math.sin(t * 1.3 + i) * 2 + u * 7, z = TZ - 8 + hash(i, 4, 0) * 22 + Math.cos(t + i) * 1.5;
+    if (Math.hypot(x, z) > RAD) continue;
+    R.voxel(x, y, z, PINK[i & 3], night ? 0.95 : 1.1, 0.45);
+  }
+  // 발광 후광(밤): 등롱·석등, 등불 흔들림
+  if (night) for (const [x, y, z, c, r, s] of LAMPS) R.glow(x, y, z, c, r, s * (0.88 + 0.12 * Math.sin(t * 9 + x) * Math.sin(t * 5.3 + z)));
+  if (night) R.glow(0, 6, -1, [255, 220, 160], 22, 0.22);   // 열린 장지문 안쪽 불빛
+  // 하늘: 밤 별·구름 / 낮 뭉게구름
+  if (night) {
+    const [mx, my, mr] = moonPos();
+    for (let i = 0; i < 46; i++) {
+      const X = hash(i, 7, 1) * R.BW, Y = hash(i, 8, 1) * R.BH * 0.62, tw = Math.sin(t * 2.4 + i * 1.7); if (tw < -0.2) continue;
+      const L = tw > 0.6 && i % 4 === 0 ? 2 : tw > 0.3 ? 1 : 0, c = STAR_COL[i % 5];
+      R.sky(X, Y, c); for (let k = 1; k <= L; k++) { const f = k === L ? 0.55 : 1; R.sky(X + k, Y, c, f); R.sky(X - k, Y, c, f); R.sky(X, Y + k, c, f); R.sky(X, Y - k, c, f); }
+    }
+    for (const [dy, w, sp] of [[0.15, 1.6, 1.2], [0.55, 1.2, 0.8]]) {      // 달 앞을 지나는 보라 구름 두 줄
+      const len = mr * w * 1.6, x0 = mx - mr * 2.5 + ((t * sp) % (mr * 5)), y0 = my - mr + mr * 2 * dy + 2;
+      for (let x = 0; x < len; x++) for (let j = 0; j < 2; j++) if (!(j === 1 && (x < 3 || x > len - 3))) R.sky(x0 + x, y0 + j, [190, 120, 214]);
+    }
+  } else {
+    for (const [cx0, cy, w] of CLOUDS) {
+      const cx = ((cx0 + t * 0.006) % 1.25 - 0.12) * R.BW, Y0 = cy * R.BH;
+      for (let y = -w * 0.5; y <= w * 0.3; y++) for (let x = -w; x <= w; x++) {
+        const top = -w * 0.32 - Math.sin(x * 0.33) * w * 0.12 - Math.cos(x * 0.15) * w * 0.1 + Math.abs(x) * 0.26; if (y < top) continue;
+        R.sky(cx + x, Y0 + y, y > w * 0.08 ? [204, 226, 248] : [255, 255, 255]);
+      }
+    }
+  }
+};
+
+// ---- 후처리: 낮밤 색 보정 → 채도 1.25 → 밝기 4단계 → 색 24단위 → 외곽선
+D.post = P => {
+  const px = P.px, zb = P.zb, N = px.length;
+  for (let q = 0; q < N; q++) {
+    if (zb[q] <= -1e8) continue;
+    const c = px[q]; let r = c & 255, g = c >> 8 & 255, b = c >> 16 & 255;
+    const m = (r + g + b) / 3; r = m + (r - m) * 1.25; g = m + (g - m) * 1.25; b = m + (b - m) * 1.25;
+    const lum = (r * 0.3 + g * 0.59 + b * 0.11) / 255;
+    if (night) { const sh = Math.max(0, 0.5 - lum) * 0.9, hi = Math.max(0, lum - 0.6) * 0.7;
+      r += (50 - r) * sh + (255 - r) * hi * 0.45; g += (40 - g) * sh + (206 - g) * hi * 0.3; b += (150 - b) * sh + (236 - b) * hi * 0.45; }
+    else { if (g > r && g > b) { r += (g - r) * 0.42; b *= 0.72; }
+      const sh = Math.max(0, 0.42 - lum) * 0.6, hi = Math.max(0, lum - 0.58) * 0.6;
+      r += (56 - r) * sh + (255 - r) * hi * 0.4; g += (112 - g) * sh + (250 - g) * hi * 0.4; b += (124 - b) * sh + (212 - b) * hi * 0.4;
+      r = r * 1.05 + 10; g = g * 1.05 + 10; b = b * 1.03 + 8; }
+    px[q] = (0xff000000 | (Math.max(0, Math.min(255, b)) << 16) | (Math.max(0, Math.min(255, g)) << 8) | Math.max(0, Math.min(255, r))) >>> 0;
+  }
+  P.cel(4); P.posterize(24);
+  P.outline(night ? [30, 18, 74] : [36, 62, 42], 5);
+};
+
+applyMode();
+D.start();
+</script>
+</body>
+</html>

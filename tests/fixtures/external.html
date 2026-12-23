@@ -1,0 +1,6 @@
+<!doctype html><meta charset="utf-8"><title>외부 요청</title>
+<style>html,body{margin:0;height:100%;background:#123}canvas{width:100vw;height:100vh;display:block}</style>
+<img src="https://example.invalid/x.png" alt="" style="position:fixed;left:0;top:0;width:1px">
+<canvas id="c" width="160" height="120"></canvas>
+<script>const g=document.getElementById('c').getContext('2d');
+(function f(t){g.fillStyle='#123';g.fillRect(0,0,160,120);g.fillStyle='#fc4';g.fillRect((t/10)%160,50,20,20);requestAnimationFrame(f)})(0);</script>
