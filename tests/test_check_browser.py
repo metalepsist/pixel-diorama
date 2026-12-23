@@ -7,7 +7,7 @@ import pytest
 
 from conftest import BASE, FIX, ROOT
 
-FAST = ["--settle", "0.4", "--fps-seconds", "1", "--throttle", "1", "--phone", "390x844", "--size", "800x600"]
+FAST = ["--settle", "0.4", "--fps-seconds", "1", "--throttle", "1", "--phone", "390x844", "--size", "800x600", "--no-jitter"]
 
 
 def run(target, tmp_path, *extra):
@@ -112,3 +112,35 @@ def test_base_subjects_pass_with_shots_and_questions(tmp_path):
         assert (tmp_path / e["shot"].split("/")[-1]).exists()
         assert e["need"] in e["vision"]
     assert "vision 확인" in out and "질문:" in out
+
+
+def test_jitter_bench_and_baseline_roundtrip(tmp_path):
+    base = tmp_path / "base.json"
+    extra = ["--jitter-frames", "8", "--bench"]
+    # FAST 의 --no-jitter 를 뒤 인자가 되돌릴 수 없으므로 FAST 없이 직접 돌린다
+    import subprocess
+    pytest.importorskip("playwright.sync_api")
+
+    def go(out, *more):
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "diorama_check.py"), str(BASE), "--out", str(out), "--settle", "0.4",
+                            "--fps-seconds", "1", "--throttle", "1", "--size", "800x600", *extra, *more],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode == 2:
+            pytest.skip("검사 도구가 브라우저를 띄우지 못했다: " + r.stderr[-200:])
+        return r.returncode, r.stdout, json.loads((out / "summary.json").read_text())
+
+    code, out, s = go(tmp_path / "a", "--save-baseline", str(base))
+    assert code in (0, 3), out
+    assert s["jitter"]["frames"] == 9 and 0 <= s["jitter"]["share"] <= 1 and (tmp_path / "a" / "jitter.png").exists()
+    assert s["bench"]["desktop"]["ms"] > 0 and s["bench"]["phone"]["ms"] > 0
+    saved = json.loads(base.read_text())["metrics"]
+    assert saved["bench_ms"] > 0 and saved["subjects"] and "jitter_share" in saved
+    # 같은 화면을 기준선과 비교: 주의 중 "기준선보다" 가 없어야 한다(주의가 있어도 기준선 문구는 없음)
+    code, out, s = go(tmp_path / "b", "--baseline", str(base))
+    assert s["baseline"]["compared"] and not any("기준선보다" in w for w in s["warn"]), s["warn"]
+
+
+def test_failed_run_does_not_save_baseline(tmp_path):
+    base = tmp_path / "base.json"
+    code, out, s = run(FIX / "static.html", tmp_path, "--save-baseline", str(base))
+    assert code == 1 and not base.exists() and "저장하지 않았다" in out
