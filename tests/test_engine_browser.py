@@ -98,3 +98,16 @@ def test_measure_subjects(browser):
     assert a == page2.screenshot()
     assert not errs
     ctx.close(); ctx2.close()
+
+
+def test_bench_hook(browser):
+    ctx, page, errs = _open(browser, "?t=1&q=2")
+    b = page.evaluate("window.__diorama.bench(20, 2)")
+    assert b["ms"] > 0 and len(b["rounds"]) == 2 and b["n"] == 20 and b["quality"] == 2
+    page.wait_for_timeout(200)
+    a = page.screenshot()
+    ctx2, page2, _ = _open(browser, "?t=1&q=2")
+    page2.wait_for_timeout(200)
+    assert a == page2.screenshot()      # 측정 뒤 화면은 원래 시각 그대로
+    assert not errs
+    ctx.close(); ctx2.close()

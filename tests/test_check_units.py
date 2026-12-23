@@ -100,3 +100,52 @@ def test_thresholds_match_reference_doc():
     for v in [f"{dc.SUBJ_MEMBER_PX}px", f"{dc.SUBJ_LONG}×{dc.SUBJ_SHORT}", f"{dc.SUBJ_MEMBER_CSS} CSS px",
               f"{int(dc.SUBJ_OCCLUDED * 100)}%", f"{int(dc.SUBJ_OVERLAP * 100)}%", f"{dc.SUBJ_TIMES}시각"]:
         assert v in ref, v
+
+
+# ---- 떨림·기준선
+def _flat(v, size=(10, 10)):
+    return Image.new("RGB", size, (v, v, v))
+
+
+def test_jitter_counts_back_and_forth_not_one_pass():
+    flicker = [_flat(0 if i % 2 else 200) for i in range(8)]       # 켜짐·꺼짐 되풀이
+    share, m = dc.jitter_analysis(flicker)
+    assert share == 1.0 and m.size == (10, 10)
+    sweep = [_flat(0)] * 3 + [_flat(200)] * 3                       # 한 번 지나감
+    assert dc.jitter_analysis(sweep)[0] == 0.0
+    small = [_flat(0 if i % 2 else 10) for i in range(8)]           # 임계값 아래 차이
+    assert dc.jitter_analysis(small)[0] == 0.0
+    with pytest.raises(ValueError):
+        dc.jitter_analysis(flicker[:2])
+
+
+def _res(**kw):
+    r = {"stats": {"frameMs": 2.0}, "phone_stats": {"frameMs": 5.0}, "motion": {"ratio": 0.2},
+         "bench": {"desktop": {"ms": 1.0}, "phone": {"ms": 4.0}}, "jitter": {"share": 0.05},
+         "subjects": [{"name": "A", "desktop_ok": [6, 6], "phone_ok": [5, 6]}]}
+    r.update(kw)
+    return r
+
+
+def test_baseline_metrics_and_compare():
+    old = dc.baseline_metrics(_res())
+    assert old["bench_ms"] == 1.0 and old["subjects"]["A"] == {"desktop": 6, "phone": 5, "of": 6}
+    assert dc.compare_baseline(old, old) == []
+    worse = dc.baseline_metrics(_res(bench={"desktop": {"ms": 1.6}, "phone": {"ms": 4.0}}, motion={"ratio": 0.05},
+                                      jitter={"share": 0.07},
+                                      subjects=[{"name": "A", "desktop_ok": [4, 6], "phone_ok": [5, 6]}]))
+    msgs = " | ".join(dc.compare_baseline(old, worse))
+    assert "bench" in msgs and "움직임" in msgs and "떨린다" in msgs and "또렷한 시각이 줄었다" in msgs and "데스크톱 6/6 → 4/6" in msgs
+    # 작은 ms 흔들림·모자란 증가는 무시
+    tiny = dc.baseline_metrics(_res(bench={"desktop": {"ms": 1.2}, "phone": {"ms": 4.0}}))
+    assert dc.compare_baseline(old, tiny) == []
+    gone = dc.baseline_metrics(_res(subjects=[]))
+    assert any("등록되어 있지 않다" in m for m in dc.compare_baseline(old, gone))
+
+
+def test_new_thresholds_match_reference_doc():
+    from conftest import ROOT
+    ref = (ROOT / "references" / "복셀-픽셀-장면.md").read_text(encoding="utf-8")
+    for v in [f"{dc.JITTER_FRAMES}프레임", f"{int(dc.JITTER_WARN * 100)}%", f"{dc.JITTER_FLIPS}번", f"{int((dc.BASE_SLOWER - 1) * 100)}%",
+              f"{dc.BENCH_PHONE_WARN_MS:g}ms"]:
+        assert v in ref, v

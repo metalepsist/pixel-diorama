@@ -39,7 +39,7 @@
  *   D.dynamic = (R,t) => { R.as(FLOCK); ...R.sprite/voxel/line/blend...; R.as(0); };
  *   반투명(R.blend)은 알파 0.35 이상인 픽셀만 "보이는 픽셀"로 센다.
  * 주소 인자: ?t=초 (시간 고정, 입력이 있을 때만 다시 그림) · ?q=0|1|2 (품질 고정)
- * 검사용: window.__stats {fps,voxels,drawn,quality,frameMs,scale,frozen} · window.__diorama{measure,subjects,period}
+ * 검사용: window.__stats {fps,voxels,drawn,quality,frameMs,scale,frozen} · window.__diorama{measure,subjects,period,bench}
  *         window.__subjects (등록 목록)
  * ===================================================================== */
 function createDiorama(opt) {
@@ -442,6 +442,19 @@ function createDiorama(opt) {
     subjects: () => subjects.map(s => Object.assign({}, s)),
     // 한 바퀴(또는 흔들기 한 주기) 초 — 검사 도구가 이 안에서 여러 시각을 고른다
     period: () => o.sway ? o.swayPeriod : o.spin ? 2 * Math.PI / Math.abs(o.spin) : 12,
+    // 프레임 제한(rAF) 없이 render 를 직접 n 번 돌려 프레임당 ms 를 잰다. rounds 번 중 가장 빠른 값(다른 부하는 느리게만 만든다).
+    // 마지막에 픽셀 하나를 읽어 캔버스 작업이 끝나길 기다린다. 시각은 현재 시각부터 1/60초씩 나아간다.
+    bench(n = 120, rounds = 3) {
+      const t0 = D.time, ms = [];
+      for (let r = 0; r < rounds; r++) {
+        const a = performance.now();
+        for (let i = 0; i < n; i++) render(t0 + i / 60, 1 / 60);
+        bctx.getImageData(0, 0, 1, 1);
+        ms.push((performance.now() - a) / n);
+      }
+      mMode = 0; D.time = t0; render(t0, 0); dirty = true;
+      return { ms: Math.round(Math.min(...ms) * 100) / 100, rounds: ms.map(v => Math.round(v * 100) / 100), n, quality: D.quality.level };
+    },
     // 시각 t 에서 주인공마다: 보이는 픽셀(px)·상자(버퍼 px, CSS px)·가림 비율(occluded: 혼자 그렸을 때 대비 가려진 몫)·
     // 겹침 비율(overlap: 보이는 픽셀 중 바로 뒤에 다른 주인공이 있는 몫 — 앞을 지나며 섞임)·평균색. 측정 뒤 그 시각을 화면에 그린다
     measure(t) {

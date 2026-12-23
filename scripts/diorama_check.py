@@ -19,6 +19,11 @@
      보이는 픽셀·상자·가림 비율·다른 주인공과 겹침 비율을 재고, 기준 미달이면 실패.
      주인공마다 확대 캡처(subject-*.png)와 vision 에 그대로 넘길 질문을 출력한다.
      등록이 없으면 실패.
+  8. 떨림: 시간을 고정하고 카메라를 조금씩 돌리며 연속 프레임을 비교해, 밝기가 오르내림을 되풀이하는
+     픽셀의 비율을 잰다(jitter.png 에 빨강으로 표시). 기준 넘으면 주의. `--no-jitter` 로 끈다.
+  9. `--bench`: rAF 제한 없이 그리기를 직접 돌려 프레임당 ms(3회 중 최소)를 데스크톱·폰(CPU 감속)에서 잰다.
+ 10. 기준선: `--save-baseline 파일` 로 이번 수치를 저장하고, 다음 실행에서 `--baseline 파일` 로 비교해
+     느려짐·또렷한 시각 감소·움직임 감소·떨림 증가를 주의로 낸다. 실패가 있으면 저장하지 않는다.
 
 종료 코드: 0 통과, 1 실패, 2 실행 불가(playwright 없음 등), 3 주의만 남음.
 결과 그림 경로와 요약을 출력하고, 같은 내용을 OUT/summary.json 에 남긴다.
@@ -47,6 +52,22 @@ SUBJ_OCCLUDED = 0.5          # 다른 물체에 가려진 몫 이하
 SUBJ_OVERLAP = 0.4           # 보이는 픽셀 중 바로 뒤가 다른 주인공인 몫(앞을 지나며 섞임) 이하
 SUBJ_TIMES = 6               # 한 바퀴 안에서 잴 시각 수
 SUBJ_COLOR_DIST = 110        # 요구 색(rgb)과 평균색의 거리 이 값 넘으면 주의
+
+# 떨림: 시간 고정 + 카메라를 한 프레임에 1px 씩 끌어 돌린다. 밝기가 JITTER_DELTA 넘게 오르고 내리고를 JITTER_FLIPS 번 이상
+# 되풀이하는 픽셀이 떨리는 픽셀이다(가장자리가 한 번 지나가는 것은 방향이 한 번만 바뀌므로 세지 않는다).
+JITTER_FRAMES = 32
+JITTER_DELTA = 30
+JITTER_FLIPS = 3
+JITTER_WARN = 0.25           # 떨리는 픽셀이 버퍼의 25% 넘으면 주의(잔무늬 땅은 정상이어도 높게 나오므로 절대값은 느슨하게, 기준선 대비 증가를 주로 본다)
+
+# 프레임당 ms(--bench). 폰은 CPU 감속을 건 값. 60fps 예산 16.7ms, 30fps 는 33ms
+BENCH_PHONE_WARN_MS = 33.0
+
+# 기준선 비교: 이만큼 나빠지면 주의
+BASE_SLOWER = 1.25           # 프레임당 ms 가 25% 넘게 늘면
+BASE_SLOWER_MIN_MS = 0.3     # 단, 늘어난 양이 이 ms 이상일 때만(작은 값의 흔들림 무시)
+BASE_MOTION_DROP = 0.5       # 움직임 비율이 절반 아래로
+BASE_JITTER_UP = 0.005       # 떨림 비율이 0.5%p 넘게 늘면
 
 
 # ---------------------------------------------------------------- 그림 계산(브라우저 없이도 시험 가능)
@@ -223,7 +244,103 @@ def measure_subjects(page, times, scale_x: float):
     return out
 
 
+# ---------------------------------------------------------------- 떨림·기준선(브라우저 없이도 시험 가능)
+def jitter_analysis(frames, delta: int = JITTER_DELTA, min_flips: int = JITTER_FLIPS):
+    """연속 프레임(같은 크기 RGB 그림들)에서 떨리는 픽셀 비율과 지도(빨강 = 떨림)를 돌려준다.
+
+    픽셀마다 밝기 변화가 `delta` 넘는 것만 보고, 그 방향(오름/내림)이 바뀐 횟수가 `min_flips` 이상이면 떨림.
+    """
+    from PIL import Image
+    if len(frames) < 3:
+        raise ValueError("프레임이 3장 이상 필요하다")
+    lums = [f.convert("L").tobytes() for f in frames]
+    n = len(lums[0])
+    flips = [0] * n
+    way = [0] * n
+    for prev, cur in zip(lums, lums[1:]):
+        for i in range(n):
+            d = cur[i] - prev[i]
+            if d > delta:
+                s = 1
+            elif d < -delta:
+                s = -1
+            else:
+                continue
+            if way[i] and s != way[i]:
+                flips[i] += 1
+            way[i] = s
+    bad = sum(1 for v in flips if v >= min_flips)
+    base = lums[0]
+    img = Image.new("RGB", frames[0].size)
+    img.putdata([(min(255, int(base[i] * 0.4) + (255 if flips[i] >= min_flips else flips[i] * 40)), int(base[i] * 0.4), int(base[i] * 0.4))
+                 for i in range(n)])
+    return bad / n, img
+
+
+def baseline_metrics(res: dict) -> dict:
+    """요약(res)에서 기준선에 저장·비교할 수치만 뽑는다."""
+    st, ps = res.get("stats") or {}, res.get("phone_stats") or {}
+    bench = res.get("bench") or {}
+    m = {
+        "motion_ratio": (res.get("motion") or {}).get("ratio"),
+        "frame_ms": st.get("frameMs"),
+        "phone_frame_ms": ps.get("frameMs"),
+        "bench_ms": (bench.get("desktop") or {}).get("ms"),
+        "bench_phone_ms": (bench.get("phone") or {}).get("ms"),
+        "jitter_share": (res.get("jitter") or {}).get("share"),
+        "subjects": {e["name"]: {"desktop": e["desktop_ok"][0], "phone": e["phone_ok"][0], "of": e["desktop_ok"][1]}
+                     for e in res.get("subjects") or []},
+    }
+    return {k: v for k, v in m.items() if v is not None}
+
+
+def compare_baseline(old: dict, new: dict) -> list[str]:
+    """저장된 기준선(old)보다 나빠진 것을 말로 돌려준다. 없던 수치는 비교하지 않는다."""
+    out = []
+    for key, label in (("bench_ms", "데스크톱 프레임당 ms(bench)"), ("bench_phone_ms", "폰 프레임당 ms(bench)"),
+                       ("frame_ms", "데스크톱 frameMs"), ("phone_frame_ms", "폰 frameMs")):
+        a, b = old.get(key), new.get(key)
+        if a and b is not None and b > a * BASE_SLOWER and b - a >= BASE_SLOWER_MIN_MS:
+            out.append(f"기준선보다 느려졌다: {label} {a} → {b}")
+    a, b = old.get("motion_ratio"), new.get("motion_ratio")
+    if a and b is not None and b < a * BASE_MOTION_DROP:
+        out.append(f"기준선보다 움직임이 줄었다: 두 시각 차이 {a:.2%} → {b:.2%}")
+    a, b = old.get("jitter_share"), new.get("jitter_share")
+    if a is not None and b is not None and b > a + BASE_JITTER_UP:
+        out.append(f"기준선보다 더 떨린다: 떨리는 픽셀 {a:.2%} → {b:.2%}")
+    for name, o in (old.get("subjects") or {}).items():
+        n = (new.get("subjects") or {}).get(name)
+        if n is None:
+            out.append(f"기준선에 있던 주인공 '{name}' 이(가) 이번에는 등록되어 있지 않다")
+            continue
+        for key, label in (("desktop", "데스크톱"), ("phone", "폰")):
+            if n[key] < o[key]:
+                out.append(f"기준선보다 또렷한 시각이 줄었다: 주인공 '{name}' {label} {o[key]}/{o['of']} → {n[key]}/{n['of']}")
+    return out
+
+
 # ---------------------------------------------------------------- 브라우저
+
+def capture_jitter(page, frames: int = JITTER_FRAMES):
+    """시간을 고정한 화면에서 카메라를 한 프레임에 1px 씩 끌며 버퍼 캔버스를 프레임마다 받는다. 캔버스가 없으면 None."""
+    from PIL import Image
+    import base64
+    import io
+    if not page.evaluate("!!document.getElementById('view') && !!document.getElementById('view').toDataURL"):
+        return None
+    box = page.evaluate("(() => { const r = document.getElementById('view').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()")
+    grab = lambda: Image.open(io.BytesIO(base64.b64decode(  # noqa: E731
+        page.evaluate("document.getElementById('view').toDataURL('image/png')").split(",", 1)[1]))).convert("RGB")
+    out = [grab()]
+    page.mouse.move(box[0], box[1])
+    page.mouse.down()
+    for i in range(1, frames + 1):
+        page.mouse.move(box[0] + i, box[1])
+        frame_wait(page)
+        out.append(grab())
+    page.mouse.up()
+    return out
+
 def with_query(url: str, **params) -> str:
     s = urlsplit(url)
     q = [(k, v) for k, v in parse_qsl(s.query, keep_blank_values=True) if k not in params]
@@ -394,6 +511,27 @@ def run(args) -> int:
             desk_meas = measure_subjects(ps0, subj_times, 1.0)
         ps0.close()
 
+        # 8. 떨림: 시간 고정 + 카메라를 조금씩 돌리며 연속 프레임 비교
+        res["jitter"] = None
+        if not args.no_jitter:
+            pj = open_page(ctx, with_query(target, t=ta, **extra), watch, args.settle)
+            jf = capture_jitter(pj, args.jitter_frames)
+            pj.close()
+            if jf:
+                share, jmap = jitter_analysis(jf)
+                jmap.save(S("jitter"))
+                res["jitter"] = {"share": round(share, 4), "frames": len(jf), "path": str(S("jitter")), "buffer": list(jf[0].size)}
+                res["shots"]["jitter"] = str(S("jitter"))
+
+        # 9. bench(데스크톱): 품질 2 로 고정해 rAF 제한 없이 그리기를 직접 돌린다
+        res["bench"] = {}
+        if args.bench:
+            pbn = open_page(ctx, with_query(target, t=ta, q=2, **extra), watch, args.settle)
+            b_ = pbn.evaluate("window.__diorama && window.__diorama.bench ? window.__diorama.bench(120, 3) : null")
+            pbn.close()
+            if b_:
+                res["bench"]["desktop"] = b_
+
         # 4'. 여러 시각 모음(회전하며 주인공이 어느 각도에서 알아보이는지)
         if args.sheet:
             from PIL import Image
@@ -460,6 +598,17 @@ def run(args) -> int:
         res["phone_stats"] = read_stats(pq)
         res["phone_throttle"] = args.throttle
         pq.close()
+        if args.bench:
+            pbp = open_page(pctx, with_query(target, t=ta, q=2, **extra), watch, 0.2)
+            if args.throttle > 1:
+                try:
+                    pctx.new_cdp_session(pbp).send("Emulation.setCPUThrottlingRate", {"rate": args.throttle})
+                except Exception:  # noqa: BLE001
+                    pass
+            bp = pbp.evaluate("window.__diorama && window.__diorama.bench ? window.__diorama.bench(60, 3) : null")
+            pbp.close()
+            if bp:
+                res["bench"]["phone"] = dict(bp, throttle=args.throttle)
         res["shots"]["phone"] = str(S("phone"))
         pctx.close()
         browser.close()
@@ -529,6 +678,15 @@ def run(args) -> int:
     ps = res.get("phone_stats")
     if ps and ps.get("fps") is not None and ps["fps"] < FPS_WARN:
         W.append(f"폰 크기(CPU {args.throttle:g}배 감속) fps {ps['fps']} < {FPS_WARN} (참고값) — 품질 단계·입자 수를 줄인다")
+    jt = res.get("jitter")
+    if jt and jt["share"] > JITTER_WARN:
+        W.append(f"떨리는 픽셀이 {jt['share']:.1%} (> {JITTER_WARN:.0%}) — 카메라를 천천히 돌릴 때 밝기가 오르내림을 되풀이한다. "
+                 f"{jt['path']} 의 빨강을 본다(references 9절: 위치로 흩은 켜짐·꺼짐 무늬, 외곽선 임계값 경계, 같은 깊이 두 면)")
+    bn = res.get("bench") or {}
+    if args.bench and not bn:
+        W.append("--bench 를 줬지만 window.__diorama.bench 가 없다 — 기반 틀을 새 것으로 바꿔야 잰다")
+    if bn.get("phone") and bn["phone"]["ms"] > BENCH_PHONE_WARN_MS:
+        W.append(f"폰 크기(CPU {args.throttle:g}배 감속) 프레임당 {bn['phone']['ms']}ms > {BENCH_PHONE_WARN_MS:g} — 품질 단계·입자 수·후광을 줄인다")
     if rect and rect.get("cover", 1) < 0.55:
         W.append(f"장면이 화면에서 차지하는 비중이 작다(긴 쪽 {rect['cover']:.0%})")
     pr_ = res.get("phone_rect")
@@ -548,6 +706,27 @@ def run(args) -> int:
             W.append(f"주인공 '{e['name']}' 평균색 {e['mean_rgb']} 이 요구 색 {e['rgb']} 과 멀다(거리 {e['color_dist']}) — 확대 캡처로 색을 확인한다")
     if rect and (rect["x"] < 0 or rect["y"] < 0 or rect["x"] + rect["w"] > vw + 1 or rect["y"] + rect["h"] > vh + 1):
         F.append("장면이 화면 밖으로 잘린다")
+
+    metrics = baseline_metrics(res)
+    res["baseline"] = {"compared": None, "saved": None}
+    if args.baseline:
+        bp_ = Path(args.baseline).expanduser()
+        if bp_.exists():
+            old = json.loads(bp_.read_text(encoding="utf-8")).get("metrics", {})
+            worse = compare_baseline(old, metrics)
+            W.extend(worse)
+            res["baseline"]["compared"] = str(bp_)
+        else:
+            W.append(f"기준선 파일이 없다: {bp_} (--save-baseline 로 먼저 저장한다)")
+    if args.save_baseline:
+        sp_ = Path(args.save_baseline).expanduser()
+        if F:
+            res["baseline"]["saved"] = None
+            res["baseline"]["note"] = "실패가 있어 저장하지 않았다 — 먼저 고친다"
+        else:
+            sp_.parent.mkdir(parents=True, exist_ok=True)
+            sp_.write_text(json.dumps({"version": 1, "target": target, "metrics": metrics}, ensure_ascii=False, indent=1), encoding="utf-8")
+            res["baseline"]["saved"] = str(sp_)
 
     (out / f"{pre}summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=1))
     print_summary(res, out / f"{pre}summary.json")
@@ -573,6 +752,22 @@ def print_summary(res, path):
         r = res["phone_rect"]
         print(f"폰 장면 영역: {r['w']:.0f}x{r['h']:.0f}px / {res['phone'][0]}x{res['phone'][1]}")
     print(f"fps(headless, 참고값): 데스크톱 {st.get('fps')} (q{st.get('quality')}, {st.get('frameMs')}ms/프레임, 복셀 {st.get('voxels')}) · 폰(CPU {res.get('phone_throttle')}배 감속) {ps.get('fps')} (q{ps.get('quality')}, {ps.get('frameMs')}ms)")
+    jt = res.get("jitter")
+    if jt:
+        print(f"떨림: 떨리는 픽셀 {jt['share']:.2%} (버퍼 {jt['buffer'][0]}x{jt['buffer'][1]}, {jt['frames']}프레임, 주의 기준 {JITTER_WARN:.0%}, 기준선과 비교해 본다) → {jt['path']}")
+    bn = res.get("bench") or {}
+    for key, label in (("desktop", "데스크톱"), ("phone", "폰")):
+        if bn.get(key):
+            b = bn[key]
+            extra = f", CPU {b['throttle']:g}배 감속" if b.get("throttle", 1) > 1 else ""
+            print(f"bench({label}{extra}, q{b['quality']}): 프레임당 {b['ms']}ms (≈{1000 / b['ms']:.0f}fps 상당, {b['n']}프레임 x {len(b['rounds'])}회 중 최소: {b['rounds']}) — 참고값")
+    bl = res.get("baseline") or {}
+    if bl.get("compared"):
+        print(f"기준선 비교: {bl['compared']}")
+    if bl.get("saved"):
+        print(f"기준선 저장: {bl['saved']}")
+    elif bl.get("note"):
+        print("기준선: " + bl["note"])
     for z in res["zooms"]:
         print(f"확대 {z['name']}: {z['path']} (a | b | 움직임, 영역 안 차이 {z['motion_ratio']:.2%})")
     for k, v in res["shots"].items():
@@ -623,6 +818,11 @@ def main(argv=None) -> int:
     ap.add_argument("--fps-seconds", type=float, default=4.0, help="fps 를 잴 초")
     ap.add_argument("--no-gpu", action="store_true", help="GPU 를 끄고 소프트웨어 GL 로(WebGL 화면의 최악 조건 참고)")
     ap.add_argument("--throttle", type=float, default=4.0, help="폰 fps 를 잴 때 CPU 감속 배수(1 이면 끔)")
+    ap.add_argument("--no-jitter", action="store_true", help="떨림 검사를 끈다")
+    ap.add_argument("--jitter-frames", type=int, default=JITTER_FRAMES, help="떨림 검사에서 카메라를 돌리며 받을 프레임 수")
+    ap.add_argument("--bench", action="store_true", help="rAF 제한 없이 프레임당 ms 를 잰다(데스크톱·폰 감속). 기반 틀의 window.__diorama.bench 필요")
+    ap.add_argument("--baseline", default="", help="이전에 저장한 기준선 파일과 비교해 나빠진 것을 주의로 낸다")
+    ap.add_argument("--save-baseline", default="", help="이번 수치를 기준선 파일로 저장한다(실패가 있으면 저장하지 않음)")
     args = ap.parse_args(argv)
     try:
         return run(args)
